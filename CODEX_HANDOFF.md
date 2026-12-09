@@ -36,29 +36,38 @@
 | **Personal Memory Core** | `D:\project\memory-core` | `feat/memory-core-v1` @ `caf0827` | 仅本地分支（尚未推送远程） | 独立个人记忆数据底座、适配器、管线、召回、HTTP API、MCP Server |
 | **ORBIT Hub** | `D:\project\orbit-hub` | `main` @ `1ca5e60` | 已同步 `origin/main` | 微信 RPA 中台 + 记忆星图 v2 可视化前端 + `/api/memory-core/*` 桥接层 |
 
-### 2. `D:\project\memory-core` 核心文件结构
-- **设计/计划文档**：
-  - 架构设计书：`D:\project\memory-core\docs\superpowers\specs\2026-12-09-personal-memory-core-design.md`
-  - 实施计划：`D:\project\memory-core\docs\superpowers\plans\2026-12-09-personal-memory-core.md`
+### 2. `D:\project\memory-core` 核心文件绝对路径清单
+- **交接与设计文档**：
+  - `D:\project\memory-core\CODEX_HANDOFF.md`
+  - `D:\project\memory-core\docs\superpowers\specs\2026-12-09-personal-memory-core-design.md`
+  - `D:\project\memory-core\docs\superpowers\plans\2026-12-09-personal-memory-core.md`
 - **核心代码（13 个 Python 模块，`unittest` 46/46 通过）**：
-  - `memory_core/config.py`：环境配置、4 级密级顺序、7 大默认领域、`direct` 模式下强制禁止 `vault` 出网。
-  - `memory_core/store.py`：`PgMemoryCoreStore`（PostgreSQL 18.3 生产库）+ `SqliteTestStore`（单测内存库），9 张核心表。
-  - `memory_core/adapters/ai_workspaces.py` + `config/ai_workspaces.example.yaml`：扫描本机 9 个 AI 工作区与项目文档目录（已排除 `npm/binaries/marketplace/app` 等重型目录，全量扫描约 14 秒）。
-  - `memory_core/adapters/orbit_wechat.py`：对接 ORBIT `hub.db` 与标准导出的微信聊天文件（JSON/CSV/TXT/HTML）。
-  - `memory_core/adapters/finance_bills.py` + `config/finance_rules.yaml`：银行/支付宝/微信账单解析（GBK/UTF-8-BOM/XLSX）、整数分 `BIGINT` 存储、±3 分钟跨渠道对账去重。
-  - `memory_core/adapters/manual_notes.py`：手工笔记与个人核心原则（`profile_rule`，置信度 1.0 不可被自动覆写）。
-  - `memory_core/llm_client.py`：网关兼容的 OpenAI JSON 客户端，携带 `X-Memory-Sensitivity-Tier` / `X-Memory-Purpose` 请求头与 `VaultCloudBlockedError` 硬拦截。
-  - `memory_core/pipeline.py`：事件提炼、实体/边写入、原子演进（`supersedes_atom_id`）、按密级编译档案、本地确定性财务月报、单向 Markdown 导出。
-  - `memory_core/recall.py`：~10ms 确定性多维召回 + SQL 级密级/领域隔离墙 + 参数化财务 SQL 查询。
-  - `memory_core/api.py`（`:8200` HTTP API）、`memory_core/mcp_server.py`（7 个 stdio MCP 工具）、`run.py`（CLI 入口）。
+  - `D:\project\memory-core\run.py`（CLI 入口）
+  - `D:\project\memory-core\memory_core\config.py`（环境配置、4 级密级、7 大默认领域、`direct` 模式下强制禁止 `vault` 出网）
+  - `D:\project\memory-core\memory_core\store.py`（`PgMemoryCoreStore` + `SqliteTestStore`，9 张核心表）
+  - `D:\project\memory-core\memory_core\adapters\ai_workspaces.py` + `D:\project\memory-core\config\ai_workspaces.example.yaml`（扫描本机 9 个 AI 工作区与项目文档目录）
+  - `D:\project\memory-core\memory_core\adapters\orbit_wechat.py`（对接 ORBIT `hub.db` 与标准导出的微信聊天文件 JSON/CSV/TXT/HTML）
+  - `D:\project\memory-core\memory_core\adapters\finance_bills.py` + `D:\project\memory-core\config\finance_rules.yaml`（银行/支付宝/微信账单解析、整数分 `BIGINT`、±3 分钟跨渠道对账）
+  - `D:\project\memory-core\memory_core\adapters\manual_notes.py`（手工笔记与不可覆写个人原则 `profile_rule`）
+  - `D:\project\memory-core\memory_core\llm_client.py`（网关兼容 OpenAI JSON 客户端、`VaultCloudBlockedError` 硬拦截）
+  - `D:\project\memory-core\memory_core\pipeline.py`（事件提炼、实体/边写入、原子演进、档案编译、财务月报、Markdown 导出）
+  - `D:\project\memory-core\memory_core\recall.py`（~10ms 确定性多维召回 + SQL 隔离墙 + 参数化财务 SQL）
+  - `D:\project\memory-core\memory_core\api.py`（`:8200` HTTP API）
+  - `D:\project\memory-core\memory_core\mcp_server.py`（7 个 stdio MCP 工具）
+- **测试目录**：
+  - `D:\project\memory-core\tests`
 - **运维与批处理脚本**：
-  - `scripts/deepseek_rebuild.py`：清空派生层 + 过滤噪声事件 + 并发 DeepSeek 提炼与档案编译。
-  - `scripts/deepseek_link_graph.py`：实体去重合并 + DeepSeek 跨来源网状关系边合成 + `entity_ids` 回填。
-  - `scripts/classify_entity_layers.py`：实体 3 层分类（`real_life` / `scoped_subentity` / `concept`）+ 同步 `hub.db` 真实联系人/群聊。
+  - `D:\project\memory-core\scripts\deepseek_rebuild.py`（清空派生层 + 过滤噪声 + 并发 DeepSeek 提炼与编译）
+  - `D:\project\memory-core\scripts\deepseek_link_graph.py`（实体去重 + DeepSeek 跨来源网状关系边合成 + `entity_ids` 回填）
+  - `D:\project\memory-core\scripts\classify_entity_layers.py`（实体 3 层分类 + 同步 `hub.db` 真实联系人/群聊）
 
-### 3. `D:\project\orbit-hub` 中与记忆底座相关的改动
-- `hub/memory_core_bridge.py`：挂载 `/api/memory-core/*`（`overview`、`explore`、`node/{id}`、`finance`、`sync`、`rules` 等接口），支持多维筛选、三层实体视图、实体 1-hop 关联 + 2-hop 桥接 + 关联微信群/文档召回。
-- `client/src/components/MemoryCoreExplorer.tsx`：前端「记忆星图 v2」页面（默认挂载于 `MemoryGraphPage.tsx`），包含权限视角切换、多维筛选按钮、3D 星图三层切换胶囊、实体全景关联面板、多维总结卡、6 维原子索引与财务台账。
+### 3. `D:\project\orbit-hub` 中与记忆底座相关的绝对路径
+- `D:\project\orbit-hub\hub\memory_core_bridge.py`（`/api/memory-core/*` 桥接接口）
+- `D:\project\orbit-hub\hub\app.py`（FastAPI 主入口，已挂载 bridge）
+- `D:\project\orbit-hub\client\src\components\MemoryCoreExplorer.tsx`（前端「记忆星图 v2」页面）
+- `D:\project\orbit-hub\client\src\pages\MemoryGraphPage.tsx`（默认挂载 `core_v2` 视图）
+- `D:\project\orbit-hub\data\hub.db`（ORBIT SQLite 实时库，`contacts`: 64、`messages`: 429）
+- `D:\project\orbit-hub\data\_launch_orbit_daemon.vbs`（ORBIT Hub `:8000` 常驻启动脚本）
 
 ### 4. 数据库、端口与配置现状
 - **PostgreSQL 18.3**（本机运行中，`127.0.0.1:5432`）：
@@ -81,8 +90,8 @@
 | --- | --- | --- |
 | **微信聊天记录导出工具（用户上传）** | `C:\Users\28431\.gemini\antigravity\brain\bae2aa25-f193-4bb2-83c7-41fef82b083d\.user_uploaded\media_1796798145941_ac5c0c2c.zip`（14.4 MB，原文件名 `微信聊天记录导出工具_免安装版.zip`） | 用户提供的本地微信导出工具包，用于将本机微信几千个好友、群聊及历史聊天导出为标准可读文件（JSON/CSV/HTML/TXT）；**未解压、未自动运行**。建议用户自行导出到 `D:\project\memory-core\data\wechat_exports\` 后再由 `memory-core` 适配器导入。 |
 | **本机微信数据目录** | `D:\xwechat_files`、`D:\wx\_save\xwechat_files` | 微信加密原始存储目录（包含全量几千好友与多年历史），不可直接 SQLite 读取。 |
-| **本机 AI 工作区（已接入 9 个根）** | Antigravity (`~/.gemini/antigravity/brain`)、Codex (`~/.codex/memories*`)、Claude Code (`~/.claude`)、WorkBuddy (`~/.workbuddy` & Workspace)、OpenClaw (`~/.openclaw`)、自有项目文档 (`D:\project\*`) | 已扫描入库 `1,032` 条文档/会话事件（另 69 条来自 `hub.db`）。 |
-| **ORBIT 纯 UIA 独立补丁包（副产物）** | `D:\project\ORBIT-PureUIA-Patch_20261209.zip`（与 `H:\` 备份） | 此前为另一台机器部署 ORBIT 制作的纯 UIA 补丁包，与记忆底座无直接耦合。 |
+| **本机 AI 工作区（已接入 9 个绝对路径根）** | `C:\Users\28431\.gemini\antigravity\brain`、`C:\Users\28431\.codex\memories`、`C:\Users\28431\.codex\memories_v2`、`C:\Users\28431\.claude`、`C:\Users\28431\.workbuddy`、`C:\Users\28431\WorkBuddy`、`C:\Users\28431\.openclaw`、`C:\Users\28431\.openclaw-autoclaw`、`D:\project` | 已扫描入库 `1,032` 条文档/会话事件（另 69 条来自 `D:\project\orbit-hub\data\hub.db`）。 |
+| **ORBIT 纯 UIA 独立补丁包（副产物）** | `D:\project\ORBIT-PureUIA-Patch_20261209.zip`、`H:\ORBIT-PureUIA-Patch_20261209.zip` | 此前为另一台机器部署 ORBIT 制作的纯 UIA 补丁包，与记忆底座无直接耦合。 |
 
 ---
 
