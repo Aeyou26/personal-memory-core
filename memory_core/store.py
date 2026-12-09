@@ -6,8 +6,11 @@ import json
 import re
 import sqlite3
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+import threading
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
@@ -280,6 +283,7 @@ class MemoryCoreStore(ABC):
         currency: str | None = None,
         include_excluded: bool = False,
         limit: int = 500,
+        allowed_tiers: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         ...
 
@@ -302,6 +306,7 @@ class MemoryCoreStore(ABC):
         counterparty: str | None = None,
         group_by: str = "category_l1",
         include_excluded: bool = False,
+        allowed_tiers: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         ...
 
@@ -939,9 +944,17 @@ class SqliteTestStore(MemoryCoreStore):
         counterparty: str | None = None,
         currency: str | None = None,
         include_excluded: bool = False,
-    ) -> tuple[str, list[Any]]:
+        allowed_tiers: list[str] | None = None,
+    ) -> tuple[str, list[Any]] | None:
         clauses: list[str] = []
         params: list[Any] = []
+        if allowed_tiers is not None:
+            tiers = _validate_tiers(allowed_tiers)
+            if not tiers:
+                return None
+            placeholders = ",".join("?" for _ in tiers)
+            clauses.append(f"sensitivity_tier IN ({placeholders})")
+            params.extend(tiers)
         if not include_excluded:
             clauses.append("exclude_from_totals = 0")
         if date_from:
@@ -984,9 +997,10 @@ class SqliteTestStore(MemoryCoreStore):
         currency: str | None = None,
         include_excluded: bool = False,
         limit: int = 500,
+        allowed_tiers: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         conn = self._require_conn()
-        where_sql, params = self._build_tx_where(
+        built = self._build_tx_where(
             date_from=date_from,
             date_to=date_to,
             provider=provider,
@@ -995,7 +1009,11 @@ class SqliteTestStore(MemoryCoreStore):
             counterparty=counterparty,
             currency=currency,
             include_excluded=include_excluded,
+            allowed_tiers=allowed_tiers,
         )
+        if built is None:
+            return []
+        where_sql, params = built
         sql = f"SELECT * FROM fact_transactions {where_sql} ORDER BY occurred_at DESC, id DESC LIMIT ?"
         params.append(int(limit))
         rows = conn.execute(sql, params).fetchall()
@@ -1032,29 +1050,42 @@ class SqliteTestStore(MemoryCoreStore):
         counterparty: str | None = None,
         group_by: str = "category_l1",
         include_excluded: bool = False,
+        allowed_tiers: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         if group_by not in _VALID_TX_GROUP_BY_SQLITE:
             raise ValueError(f"Unsupported group_by {group_by!r}")
-        group_expr = _VALID_TX_GROUP_BY_SQLITE[group_by]
         conn = self._require_conn()
-        where_sql, params = self._build_tx_where(
+        built = self._build_tx_where(
             date_from=date_from,
             date_to=date_to,
             direction=direction,
             category_l1=category_l1,
             counterparty=counterparty,
             include_excluded=include_excluded,
+            allowed_tiers=allowed_tiers,
         )
+        if built is None:
+            return []
+        where_sql, params = built
+        if group_by in ("none", ""):
+            select_group = "'ALL' AS group_key"
+            group_by_sql = "GROUP BY currency"
+            order_by_sql = "ORDER BY currency ASC, total_cents DESC"
+        else:
+            group_expr = _VALID_TX_GROUP_BY_SQLITE[group_by]
+            select_group = f"{group_expr} AS group_key"
+            group_by_sql = f"GROUP BY currency, {group_expr}"
+            order_by_sql = "ORDER BY currency ASC, total_cents DESC, group_key ASC"
         sql = f"""
             SELECT
                 currency,
-                {group_expr} AS group_key,
+                {select_group},
                 COUNT(*) AS tx_count,
                 COALESCE(SUM(amount_cents), 0) AS total_cents
             FROM fact_transactions
             {where_sql}
-            GROUP BY currency, {group_expr}
-            ORDER BY currency ASC, total_cents DESC, group_key ASC
+            {group_by_sql}
+            {order_by_sql}
         """
         rows = conn.execute(sql, params).fetchall()
         return [
@@ -1835,6 +1866,7 @@ class PgMemoryCoreStore(MemoryCoreStore):
     def __init__(self, dsn: str) -> None:
         self.dsn = dsn
         self._conn: Any = None
+        self._lock = threading.RLock()
 
     def _connect(self) -> Any:
         import psycopg2
@@ -1843,16 +1875,51 @@ class PgMemoryCoreStore(MemoryCoreStore):
             self._conn = psycopg2.connect(self.dsn)
         return self._conn
 
-    def _cursor(self) -> Any:
+    def _safe_rollback(self, conn: Any) -> None:
+        try:
+            if not conn.closed:
+                conn.rollback()
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if self._conn is conn:
+                self._conn = None
+
+    @contextmanager
+    def _read_cursor(self) -> Iterator[Any]:
         from psycopg2.extras import RealDictCursor
 
-        return self._connect().cursor(cursor_factory=RealDictCursor)
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                    yield cur
+            finally:
+                self._safe_rollback(conn)
+
+    @contextmanager
+    def _write_cursor(self, *, dict_cursor: bool = False) -> Iterator[Any]:
+        from psycopg2.extras import RealDictCursor
+
+        with self._lock:
+            conn = self._connect()
+            factory = RealDictCursor if dict_cursor else None
+            try:
+                with conn.cursor(cursor_factory=factory) as cur:
+                    yield cur
+                conn.commit()
+            except Exception:
+                self._safe_rollback(conn)
+                raise
 
     def close(self) -> None:
-        if self._conn is not None:
-            if not self._conn.closed:
-                self._conn.close()
-            self._conn = None
+        with self._lock:
+            if self._conn is not None:
+                if not self._conn.closed:
+                    self._conn.close()
+                self._conn = None
 
     def _ensure_database_exists(self) -> str:
         import psycopg2
@@ -1881,24 +1948,22 @@ class PgMemoryCoreStore(MemoryCoreStore):
         import psycopg2
 
         dbname = self._ensure_database_exists()
-        conn = self._connect()
         has_pgvector = False
-        try:
-            with conn.cursor() as cur:
-                cur.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+        with self._write_cursor() as cur:
+            cur.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
 
-                # Optional pgvector auto-detection via savepoint
-                cur.execute("SAVEPOINT sp_pgvector")
-                try:
-                    cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
-                    has_pgvector = True
-                    cur.execute("RELEASE SAVEPOINT sp_pgvector")
-                except psycopg2.Error:
-                    cur.execute("ROLLBACK TO SAVEPOINT sp_pgvector")
-                    cur.execute("RELEASE SAVEPOINT sp_pgvector")
-                    has_pgvector = False
+            # Optional pgvector auto-detection via savepoint
+            cur.execute("SAVEPOINT sp_pgvector")
+            try:
+                cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                has_pgvector = True
+                cur.execute("RELEASE SAVEPOINT sp_pgvector")
+            except psycopg2.Error:
+                cur.execute("ROLLBACK TO SAVEPOINT sp_pgvector")
+                cur.execute("RELEASE SAVEPOINT sp_pgvector")
+                has_pgvector = False
 
-                cur.execute(
+            cur.execute(
                     """
                     CREATE TABLE IF NOT EXISTS domains (
                         code TEXT PRIMARY KEY,
@@ -2089,25 +2154,21 @@ class PgMemoryCoreStore(MemoryCoreStore):
                     """
                 )
 
-                for dom in DEFAULT_DOMAINS:
-                    cur.execute(
-                        """
-                        INSERT INTO domains (code, name, description, parent_code, sort_order)
-                        VALUES (%s, %s, %s, %s, %s)
-                        ON CONFLICT (code) DO NOTHING
-                        """,
-                        (
-                            dom["code"],
-                            dom["name"],
-                            dom["description"],
-                            dom["parent_code"],
-                            dom["sort_order"],
-                        ),
-                    )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+            for dom in DEFAULT_DOMAINS:
+                cur.execute(
+                    """
+                    INSERT INTO domains (code, name, description, parent_code, sort_order)
+                    VALUES (%s, %s, %s, %s, %s)
+                    ON CONFLICT (code) DO NOTHING
+                    """,
+                    (
+                        dom["code"],
+                        dom["name"],
+                        dom["description"],
+                        dom["parent_code"],
+                        dom["sort_order"],
+                    ),
+                )
 
         return {
             "backend": self.backend,
@@ -2131,7 +2192,7 @@ class PgMemoryCoreStore(MemoryCoreStore):
     # --- Domains ---
 
     def list_domains(self) -> list[dict[str, Any]]:
-        with self._cursor() as cur:
+        with self._read_cursor() as cur:
             cur.execute("SELECT * FROM domains ORDER BY sort_order ASC, code ASC")
             return [self._norm_row(r) for r in cur.fetchall()]
 
@@ -2143,26 +2204,20 @@ class PgMemoryCoreStore(MemoryCoreStore):
         parent_code: str | None = None,
         sort_order: int = 100,
     ) -> None:
-        conn = self._connect()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO domains (code, name, description, parent_code, sort_order)
-                    VALUES (%s, %s, %s, %s, %s)
-                    ON CONFLICT (code) DO UPDATE SET
-                        name = EXCLUDED.name,
-                        description = EXCLUDED.description,
-                        parent_code = EXCLUDED.parent_code,
-                        sort_order = EXCLUDED.sort_order,
-                        updated_at = NOW()
-                    """,
-                    (code, name, description, parent_code, int(sort_order)),
-                )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+        with self._write_cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO domains (code, name, description, parent_code, sort_order)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (code) DO UPDATE SET
+                    name = EXCLUDED.name,
+                    description = EXCLUDED.description,
+                    parent_code = EXCLUDED.parent_code,
+                    sort_order = EXCLUDED.sort_order,
+                    updated_at = NOW()
+                """,
+                (code, name, description, parent_code, int(sort_order)),
+            )
 
     # --- Sources ---
 
@@ -2171,49 +2226,43 @@ class PgMemoryCoreStore(MemoryCoreStore):
 
         default_tier = source.get("default_tier", "personal")
         tier_rank(default_tier)
-        conn = self._connect()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO sources
-                        (source_id, source_type, display_name, default_tier,
-                         config_json, cursor_json, last_synced_at, status)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (source_id) DO UPDATE SET
-                        source_type = EXCLUDED.source_type,
-                        display_name = EXCLUDED.display_name,
-                        default_tier = EXCLUDED.default_tier,
-                        config_json = EXCLUDED.config_json,
-                        cursor_json = EXCLUDED.cursor_json,
-                        last_synced_at = EXCLUDED.last_synced_at,
-                        status = EXCLUDED.status,
-                        updated_at = NOW()
-                    """,
-                    (
-                        source["source_id"],
-                        source.get("source_type", ""),
-                        source.get("display_name", ""),
-                        default_tier,
-                        Json(source.get("config_json") or {}),
-                        Json(source.get("cursor_json") or {}),
-                        source.get("last_synced_at"),
-                        source.get("status", "active"),
-                    ),
-                )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+        with self._write_cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO sources
+                    (source_id, source_type, display_name, default_tier,
+                     config_json, cursor_json, last_synced_at, status)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (source_id) DO UPDATE SET
+                    source_type = EXCLUDED.source_type,
+                    display_name = EXCLUDED.display_name,
+                    default_tier = EXCLUDED.default_tier,
+                    config_json = EXCLUDED.config_json,
+                    cursor_json = EXCLUDED.cursor_json,
+                    last_synced_at = EXCLUDED.last_synced_at,
+                    status = EXCLUDED.status,
+                    updated_at = NOW()
+                """,
+                (
+                    source["source_id"],
+                    source.get("source_type", ""),
+                    source.get("display_name", ""),
+                    default_tier,
+                    Json(source.get("config_json") or {}),
+                    Json(source.get("cursor_json") or {}),
+                    source.get("last_synced_at"),
+                    source.get("status", "active"),
+                ),
+            )
 
     def get_source(self, source_id: str) -> dict[str, Any] | None:
-        with self._cursor() as cur:
+        with self._read_cursor() as cur:
             cur.execute("SELECT * FROM sources WHERE source_id = %s", (source_id,))
             row = cur.fetchone()
             return self._norm_row(row) if row is not None else None
 
     def list_sources(self) -> list[dict[str, Any]]:
-        with self._cursor() as cur:
+        with self._read_cursor() as cur:
             cur.execute("SELECT * FROM sources ORDER BY source_id ASC")
             return [self._norm_row(r) for r in cur.fetchall()]
 
@@ -2222,52 +2271,46 @@ class PgMemoryCoreStore(MemoryCoreStore):
     def insert_raw_events(self, events: list[dict[str, Any]]) -> dict[str, Any]:
         from psycopg2.extras import Json
 
-        conn = self._connect()
         now = _utc_now_iso()
         inserted = 0
         skipped = 0
         ids: list[int] = []
-        try:
-            with conn.cursor() as cur:
-                for ev in events:
-                    tier = ev.get("sensitivity_tier", "personal")
-                    tier_rank(tier)
-                    dedup_hash = ev.get("dedup_hash") or _compute_event_dedup_hash(ev)
-                    cur.execute(
-                        """
-                        INSERT INTO raw_events
-                            (source_id, source_type, external_id, title, content_text,
-                             participants, metadata_json, occurred_at, sensitivity_tier,
-                             dedup_hash, extract_status, extract_error)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (dedup_hash) DO NOTHING
-                        RETURNING id
-                        """,
-                        (
-                            ev.get("source_id", ""),
-                            ev.get("source_type", ""),
-                            ev.get("external_id", ""),
-                            ev.get("title", ""),
-                            ev.get("content_text", ""),
-                            list(ev.get("participants") or []),
-                            Json(ev.get("metadata_json") or {}),
-                            ev.get("occurred_at") or now,
-                            tier,
-                            dedup_hash,
-                            ev.get("extract_status", "pending"),
-                            ev.get("extract_error", ""),
-                        ),
-                    )
-                    row = cur.fetchone()
-                    if row is not None:
-                        inserted += 1
-                        ids.append(int(row[0]))
-                    else:
-                        skipped += 1
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+        with self._write_cursor() as cur:
+            for ev in events:
+                tier = ev.get("sensitivity_tier", "personal")
+                tier_rank(tier)
+                dedup_hash = ev.get("dedup_hash") or _compute_event_dedup_hash(ev)
+                cur.execute(
+                    """
+                    INSERT INTO raw_events
+                        (source_id, source_type, external_id, title, content_text,
+                         participants, metadata_json, occurred_at, sensitivity_tier,
+                         dedup_hash, extract_status, extract_error)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (dedup_hash) DO NOTHING
+                    RETURNING id
+                    """,
+                    (
+                        ev.get("source_id", ""),
+                        ev.get("source_type", ""),
+                        ev.get("external_id", ""),
+                        ev.get("title", ""),
+                        ev.get("content_text", ""),
+                        list(ev.get("participants") or []),
+                        Json(ev.get("metadata_json") or {}),
+                        ev.get("occurred_at") or now,
+                        tier,
+                        dedup_hash,
+                        ev.get("extract_status", "pending"),
+                        ev.get("extract_error", ""),
+                    ),
+                )
+                row = cur.fetchone()
+                if row is not None:
+                    inserted += 1
+                    ids.append(int(row[0]))
+                else:
+                    skipped += 1
         return {"inserted": inserted, "skipped": skipped, "ids": ids}
 
     def list_raw_events(
@@ -2296,7 +2339,7 @@ class PgMemoryCoreStore(MemoryCoreStore):
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(int(limit))
-        with self._cursor() as cur:
+        with self._read_cursor() as cur:
             cur.execute(
                 f"SELECT * FROM raw_events {where_sql} ORDER BY occurred_at ASC, id ASC LIMIT %s",
                 params,
@@ -2309,86 +2352,74 @@ class PgMemoryCoreStore(MemoryCoreStore):
         status: str,
         error: str = "",
     ) -> None:
-        conn = self._connect()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE raw_events
-                    SET extract_status = %s, extract_error = %s, updated_at = NOW()
-                    WHERE id = %s
-                    """,
-                    (status, error, int(event_id)),
-                )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+        with self._write_cursor() as cur:
+            cur.execute(
+                """
+                UPDATE raw_events
+                SET extract_status = %s, extract_error = %s, updated_at = NOW()
+                WHERE id = %s
+                """,
+                (status, error, int(event_id)),
+            )
 
     # --- Transactions ---
 
     def insert_transactions(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
         from psycopg2.extras import Json
 
-        conn = self._connect()
         now = _utc_now_iso()
         inserted = 0
         skipped = 0
         ids: list[int] = []
-        try:
-            with conn.cursor() as cur:
-                for row in rows:
-                    amount_cents = _validate_amount_cents(row["amount_cents"])
-                    tier = row.get("sensitivity_tier", "vault")
-                    tier_rank(tier)
-                    dedup_hash = row.get("dedup_hash") or _compute_tx_dedup_hash(row)
-                    cur.execute(
-                        """
-                        INSERT INTO fact_transactions
-                            (source_id, provider, account_label, external_tx_id, occurred_at,
-                             direction, amount_cents, currency, counterparty, memo, raw_category,
-                             tx_nature, category_l1, category_l2, payment_method, status,
-                             exclude_from_totals, reconciled_with_id, entity_id,
-                             sensitivity_tier, dedup_hash, raw_payload_json)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (dedup_hash) DO NOTHING
-                        RETURNING id
-                        """,
-                        (
-                            row.get("source_id", ""),
-                            row.get("provider", ""),
-                            row.get("account_label", ""),
-                            row.get("external_tx_id", ""),
-                            row.get("occurred_at") or now,
-                            row.get("direction", "out"),
-                            amount_cents,
-                            (row.get("currency") or "CNY").upper(),
-                            row.get("counterparty", ""),
-                            row.get("memo", ""),
-                            row.get("raw_category", ""),
-                            row.get("tx_nature", "expense"),
-                            row.get("category_l1", "未分类"),
-                            row.get("category_l2", ""),
-                            row.get("payment_method", ""),
-                            row.get("status", "completed"),
-                            bool(row.get("exclude_from_totals", False)),
-                            row.get("reconciled_with_id"),
-                            row.get("entity_id"),
-                            tier,
-                            dedup_hash,
-                            Json(row.get("raw_payload_json") or {}),
-                        ),
-                    )
-                    res = cur.fetchone()
-                    if res is not None:
-                        inserted += 1
-                        ids.append(int(res[0]))
-                    else:
-                        skipped += 1
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+        with self._write_cursor() as cur:
+            for row in rows:
+                amount_cents = _validate_amount_cents(row["amount_cents"])
+                tier = row.get("sensitivity_tier", "vault")
+                tier_rank(tier)
+                dedup_hash = row.get("dedup_hash") or _compute_tx_dedup_hash(row)
+                cur.execute(
+                    """
+                    INSERT INTO fact_transactions
+                        (source_id, provider, account_label, external_tx_id, occurred_at,
+                         direction, amount_cents, currency, counterparty, memo, raw_category,
+                         tx_nature, category_l1, category_l2, payment_method, status,
+                         exclude_from_totals, reconciled_with_id, entity_id,
+                         sensitivity_tier, dedup_hash, raw_payload_json)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (dedup_hash) DO NOTHING
+                    RETURNING id
+                    """,
+                    (
+                        row.get("source_id", ""),
+                        row.get("provider", ""),
+                        row.get("account_label", ""),
+                        row.get("external_tx_id", ""),
+                        row.get("occurred_at") or now,
+                        row.get("direction", "out"),
+                        amount_cents,
+                        (row.get("currency") or "CNY").upper(),
+                        row.get("counterparty", ""),
+                        row.get("memo", ""),
+                        row.get("raw_category", ""),
+                        row.get("tx_nature", "expense"),
+                        row.get("category_l1", "未分类"),
+                        row.get("category_l2", ""),
+                        row.get("payment_method", ""),
+                        row.get("status", "completed"),
+                        bool(row.get("exclude_from_totals", False)),
+                        row.get("reconciled_with_id"),
+                        row.get("entity_id"),
+                        tier,
+                        dedup_hash,
+                        Json(row.get("raw_payload_json") or {}),
+                    ),
+                )
+                res = cur.fetchone()
+                if res is not None:
+                    inserted += 1
+                    ids.append(int(res[0]))
+                else:
+                    skipped += 1
         return {"inserted": inserted, "skipped": skipped, "ids": ids}
 
     def _build_tx_where_pg(
@@ -2402,9 +2433,16 @@ class PgMemoryCoreStore(MemoryCoreStore):
         counterparty: str | None = None,
         currency: str | None = None,
         include_excluded: bool = False,
-    ) -> tuple[str, list[Any]]:
+        allowed_tiers: list[str] | None = None,
+    ) -> tuple[str, list[Any]] | None:
         clauses: list[str] = []
         params: list[Any] = []
+        if allowed_tiers is not None:
+            tiers = _validate_tiers(allowed_tiers)
+            if not tiers:
+                return None
+            clauses.append("sensitivity_tier = ANY(%s)")
+            params.append(tiers)
         if not include_excluded:
             clauses.append("exclude_from_totals = FALSE")
         if date_from:
@@ -2447,8 +2485,9 @@ class PgMemoryCoreStore(MemoryCoreStore):
         currency: str | None = None,
         include_excluded: bool = False,
         limit: int = 500,
+        allowed_tiers: list[str] | None = None,
     ) -> list[dict[str, Any]]:
-        where_sql, params = self._build_tx_where_pg(
+        built = self._build_tx_where_pg(
             date_from=date_from,
             date_to=date_to,
             provider=provider,
@@ -2457,9 +2496,13 @@ class PgMemoryCoreStore(MemoryCoreStore):
             counterparty=counterparty,
             currency=currency,
             include_excluded=include_excluded,
+            allowed_tiers=allowed_tiers,
         )
+        if built is None:
+            return []
+        where_sql, params = built
         params.append(int(limit))
-        with self._cursor() as cur:
+        with self._read_cursor() as cur:
             cur.execute(
                 f"SELECT * FROM fact_transactions {where_sql} ORDER BY occurred_at DESC, id DESC LIMIT %s",
                 params,
@@ -2478,21 +2521,15 @@ class PgMemoryCoreStore(MemoryCoreStore):
         reconciled_with_id: int,
         exclude_from_totals: bool = True,
     ) -> None:
-        conn = self._connect()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE fact_transactions
-                    SET reconciled_with_id = %s, exclude_from_totals = %s, updated_at = NOW()
-                    WHERE id = %s
-                    """,
-                    (int(reconciled_with_id), bool(exclude_from_totals), int(tx_id)),
-                )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+        with self._write_cursor() as cur:
+            cur.execute(
+                """
+                UPDATE fact_transactions
+                SET reconciled_with_id = %s, exclude_from_totals = %s, updated_at = NOW()
+                WHERE id = %s
+                """,
+                (int(reconciled_with_id), bool(exclude_from_totals), int(tx_id)),
+            )
 
     def aggregate_transactions(
         self,
@@ -2503,30 +2540,43 @@ class PgMemoryCoreStore(MemoryCoreStore):
         counterparty: str | None = None,
         group_by: str = "category_l1",
         include_excluded: bool = False,
+        allowed_tiers: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         if group_by not in _VALID_TX_GROUP_BY_PG:
             raise ValueError(f"Unsupported group_by {group_by!r}")
-        group_expr = _VALID_TX_GROUP_BY_PG[group_by]
-        where_sql, params = self._build_tx_where_pg(
+        built = self._build_tx_where_pg(
             date_from=date_from,
             date_to=date_to,
             direction=direction,
             category_l1=category_l1,
             counterparty=counterparty,
             include_excluded=include_excluded,
+            allowed_tiers=allowed_tiers,
         )
+        if built is None:
+            return []
+        where_sql, params = built
+        if group_by in ("none", ""):
+            select_group = "'ALL' AS group_key"
+            group_by_sql = "GROUP BY currency"
+            order_by_sql = "ORDER BY currency ASC, total_cents DESC"
+        else:
+            group_expr = _VALID_TX_GROUP_BY_PG[group_by]
+            select_group = f"{group_expr} AS group_key"
+            group_by_sql = f"GROUP BY currency, {group_expr}"
+            order_by_sql = "ORDER BY currency ASC, total_cents DESC, group_key ASC"
         sql = f"""
             SELECT
                 currency,
-                {group_expr} AS group_key,
+                {select_group},
                 COUNT(*) AS tx_count,
                 COALESCE(SUM(amount_cents), 0) AS total_cents
             FROM fact_transactions
             {where_sql}
-            GROUP BY currency, {group_expr}
-            ORDER BY currency ASC, total_cents DESC, group_key ASC
+            {group_by_sql}
+            {order_by_sql}
         """
-        with self._cursor() as cur:
+        with self._read_cursor() as cur:
             cur.execute(sql, params)
             return [
                 {
@@ -2541,7 +2591,7 @@ class PgMemoryCoreStore(MemoryCoreStore):
     # --- KG Nodes & Edges ---
 
     def upsert_kg_node(self, node: dict[str, Any]) -> int:
-        from psycopg2.extras import Json, RealDictCursor
+        from psycopg2.extras import Json
 
         node_type = _validate_node_type(node["node_type"])
         canonical_name = str(node["canonical_name"]).strip()
@@ -2550,81 +2600,74 @@ class PgMemoryCoreStore(MemoryCoreStore):
         tier = node.get("sensitivity_tier", "personal")
         tier_rank(tier)
 
-        conn = self._connect()
-        try:
-            with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute(
-                    "SELECT * FROM kg_nodes WHERE node_type = %s AND canonical_name = %s",
-                    (node_type, canonical_name),
+        with self._write_cursor(dict_cursor=True) as cur:
+            cur.execute(
+                "SELECT * FROM kg_nodes WHERE node_type = %s AND canonical_name = %s",
+                (node_type, canonical_name),
+            )
+            existing = cur.fetchone()
+            if existing is not None:
+                new_aliases = _merge_unique_str_list(
+                    list(existing["aliases"] or []),
+                    list(node.get("aliases") or []),
                 )
-                existing = cur.fetchone()
-                if existing is not None:
-                    new_aliases = _merge_unique_str_list(
-                        list(existing["aliases"] or []),
-                        list(node.get("aliases") or []),
-                    )
-                    merged_ts = {
-                        **dict(existing["tier_summaries"] or {}),
-                        **dict(node.get("tier_summaries") or {}),
-                    }
-                    merged_attrs = {
-                        **dict(existing["attributes_json"] or {}),
-                        **dict(node.get("attributes_json") or {}),
-                    }
-                    summary = (
-                        node["summary"]
-                        if node.get("summary") not in (None, "")
-                        else existing["summary"]
-                    )
-                    new_tier = (
-                        tier
-                        if "sensitivity_tier" in node
-                        else existing["sensitivity_tier"]
-                    )
-                    cur.execute(
-                        """
-                        UPDATE kg_nodes
-                        SET aliases = %s, summary = %s, tier_summaries = %s,
-                            attributes_json = %s, sensitivity_tier = %s, updated_at = NOW()
-                        WHERE id = %s
-                        """,
-                        (
-                            new_aliases,
-                            summary,
-                            Json(merged_ts),
-                            Json(merged_attrs),
-                            new_tier,
-                            int(existing["id"]),
-                        ),
-                    )
-                    conn.commit()
-                    return int(existing["id"])
-
+                merged_ts = {
+                    **dict(existing["tier_summaries"] or {}),
+                    **dict(node.get("tier_summaries") or {}),
+                }
+                merged_attrs = {
+                    **dict(existing["attributes_json"] or {}),
+                    **dict(node.get("attributes_json") or {}),
+                }
+                summary = (
+                    node["summary"]
+                    if node.get("summary") not in (None, "")
+                    else existing["summary"]
+                )
+                new_tier = (
+                    tier
+                    if "sensitivity_tier" in node
+                    else existing["sensitivity_tier"]
+                )
                 cur.execute(
                     """
-                    INSERT INTO kg_nodes
-                        (node_type, canonical_name, aliases, summary,
-                         tier_summaries, attributes_json, sensitivity_tier)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
-                    RETURNING id
+                    UPDATE kg_nodes
+                    SET aliases = %s, summary = %s, tier_summaries = %s,
+                        attributes_json = %s, sensitivity_tier = %s, updated_at = NOW()
+                    WHERE id = %s
                     """,
                     (
-                        node_type,
-                        canonical_name,
-                        _merge_unique_str_list([], list(node.get("aliases") or [])),
-                        node.get("summary", ""),
-                        Json(dict(node.get("tier_summaries") or {})),
-                        Json(dict(node.get("attributes_json") or {})),
-                        tier,
+                        new_aliases,
+                        summary,
+                        Json(merged_ts),
+                        Json(merged_attrs),
+                        new_tier,
+                        int(existing["id"]),
                     ),
                 )
-                row = cur.fetchone()
-                conn.commit()
-                assert row is not None
-                return int(row["id"])
-        except Exception:
-            conn.rollback()
-            raise
+                return int(existing["id"])
+
+            cur.execute(
+                """
+                INSERT INTO kg_nodes
+                    (node_type, canonical_name, aliases, summary,
+                     tier_summaries, attributes_json, sensitivity_tier)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                RETURNING id
+                """,
+                (
+                    node_type,
+                    canonical_name,
+                    _merge_unique_str_list([], list(node.get("aliases") or [])),
+                    node.get("summary", ""),
+                    Json(dict(node.get("tier_summaries") or {})),
+                    Json(dict(node.get("attributes_json") or {})),
+                    tier,
+                ),
+            )
+            row = cur.fetchone()
+            assert row is not None
+            return int(row["id"])
 
     def get_kg_nodes(
         self,
@@ -2656,7 +2699,7 @@ class PgMemoryCoreStore(MemoryCoreStore):
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(int(limit))
-        with self._cursor() as cur:
+        with self._read_cursor() as cur:
             cur.execute(
                 f"SELECT * FROM kg_nodes {where_sql} ORDER BY id ASC LIMIT %s",
                 params,
@@ -2683,42 +2726,36 @@ class PgMemoryCoreStore(MemoryCoreStore):
         if not rel:
             raise ValueError("relation_type must be non-empty")
 
-        conn = self._connect()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO kg_edges
-                        (src_node_id, dst_node_id, relation_type, description, weight,
-                         sensitivity_tier, source_atom_id, metadata_json)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (src_node_id, dst_node_id, relation_type) DO UPDATE SET
-                        description = EXCLUDED.description,
-                        weight = EXCLUDED.weight,
-                        sensitivity_tier = EXCLUDED.sensitivity_tier,
-                        source_atom_id = EXCLUDED.source_atom_id,
-                        metadata_json = EXCLUDED.metadata_json,
-                        updated_at = NOW()
-                    RETURNING id
-                    """,
-                    (
-                        src_id,
-                        dst_id,
-                        rel,
-                        edge.get("description", ""),
-                        float(edge.get("weight", 1.0)),
-                        tier,
-                        edge.get("source_atom_id"),
-                        Json(edge.get("metadata_json") or {}),
-                    ),
-                )
-                row = cur.fetchone()
-            conn.commit()
+        with self._write_cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO kg_edges
+                    (src_node_id, dst_node_id, relation_type, description, weight,
+                     sensitivity_tier, source_atom_id, metadata_json)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (src_node_id, dst_node_id, relation_type) DO UPDATE SET
+                    description = EXCLUDED.description,
+                    weight = EXCLUDED.weight,
+                    sensitivity_tier = EXCLUDED.sensitivity_tier,
+                    source_atom_id = EXCLUDED.source_atom_id,
+                    metadata_json = EXCLUDED.metadata_json,
+                    updated_at = NOW()
+                RETURNING id
+                """,
+                (
+                    src_id,
+                    dst_id,
+                    rel,
+                    edge.get("description", ""),
+                    float(edge.get("weight", 1.0)),
+                    tier,
+                    edge.get("source_atom_id"),
+                    Json(edge.get("metadata_json") or {}),
+                ),
+            )
+            row = cur.fetchone()
             assert row is not None
             return int(row[0])
-        except Exception:
-            conn.rollback()
-            raise
 
     def get_kg_edges_for_nodes(
         self,
@@ -2730,7 +2767,7 @@ class PgMemoryCoreStore(MemoryCoreStore):
         if not node_ids or not tiers:
             return []
         int_ids = [int(i) for i in node_ids]
-        with self._cursor() as cur:
+        with self._read_cursor() as cur:
             cur.execute(
                 """
                 SELECT * FROM kg_edges
@@ -2775,78 +2812,29 @@ class PgMemoryCoreStore(MemoryCoreStore):
         source_event_ids = [int(x) for x in (atom.get("source_event_ids") or [])]
         occurred_at = atom.get("occurred_at") or now
 
-        conn = self._connect()
-        try:
-            with conn.cursor() as cur:
-                if atom.get("id") is not None:
-                    atom_id = int(atom["id"])
-                    cur.execute(
-                        """
-                        UPDATE memory_atoms
-                        SET atom_key = COALESCE(%s, atom_key),
-                            title = %s,
-                            content = %s,
-                            kind = %s,
-                            state = %s,
-                            domains = %s,
-                            entity_ids = %s,
-                            sensitivity_tier = %s,
-                            confidence = %s,
-                            importance = %s,
-                            occurred_at = %s,
-                            valid_until = %s,
-                            source_event_ids = %s,
-                            superseded_by_id = %s,
-                            metadata_json = %s,
-                            updated_at = NOW()
-                        WHERE id = %s
-                        """,
-                        (
-                            atom_key,
-                            atom.get("title", ""),
-                            atom["content"],
-                            kind,
-                            state,
-                            domains,
-                            entity_ids,
-                            tier,
-                            float(atom.get("confidence", 0.8)),
-                            float(atom.get("importance", 1.0)),
-                            occurred_at,
-                            atom.get("valid_until"),
-                            source_event_ids,
-                            atom.get("superseded_by_id"),
-                            Json(atom.get("metadata_json") or {}),
-                            atom_id,
-                        ),
-                    )
-                    conn.commit()
-                    return atom_id
-
+        with self._write_cursor() as cur:
+            if atom.get("id") is not None:
+                atom_id = int(atom["id"])
                 cur.execute(
                     """
-                    INSERT INTO memory_atoms
-                        (atom_key, title, content, kind, state, domains, entity_ids,
-                         sensitivity_tier, confidence, importance, occurred_at, valid_until,
-                         source_event_ids, superseded_by_id, metadata_json)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (atom_key) DO UPDATE SET
-                        title = EXCLUDED.title,
-                        content = EXCLUDED.content,
-                        kind = EXCLUDED.kind,
-                        state = EXCLUDED.state,
-                        domains = EXCLUDED.domains,
-                        entity_ids = EXCLUDED.entity_ids,
-                        sensitivity_tier = EXCLUDED.sensitivity_tier,
-                        confidence = EXCLUDED.confidence,
-                        importance = EXCLUDED.importance,
-                        occurred_at = EXCLUDED.occurred_at,
-                        valid_until = EXCLUDED.valid_until,
-                        source_event_ids = EXCLUDED.source_event_ids,
-                        superseded_by_id = EXCLUDED.superseded_by_id,
-                        metadata_json = EXCLUDED.metadata_json,
+                    UPDATE memory_atoms
+                    SET atom_key = COALESCE(%s, atom_key),
+                        title = %s,
+                        content = %s,
+                        kind = %s,
+                        state = %s,
+                        domains = %s,
+                        entity_ids = %s,
+                        sensitivity_tier = %s,
+                        confidence = %s,
+                        importance = %s,
+                        occurred_at = %s,
+                        valid_until = %s,
+                        source_event_ids = %s,
+                        superseded_by_id = %s,
+                        metadata_json = %s,
                         updated_at = NOW()
-                    RETURNING id
+                    WHERE id = %s
                     """,
                     (
                         atom_key,
@@ -2864,18 +2852,60 @@ class PgMemoryCoreStore(MemoryCoreStore):
                         source_event_ids,
                         atom.get("superseded_by_id"),
                         Json(atom.get("metadata_json") or {}),
+                        atom_id,
                     ),
                 )
-                row = cur.fetchone()
-            conn.commit()
+                return atom_id
+
+            cur.execute(
+                """
+                INSERT INTO memory_atoms
+                    (atom_key, title, content, kind, state, domains, entity_ids,
+                     sensitivity_tier, confidence, importance, occurred_at, valid_until,
+                     source_event_ids, superseded_by_id, metadata_json)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (atom_key) DO UPDATE SET
+                    title = EXCLUDED.title,
+                    content = EXCLUDED.content,
+                    kind = EXCLUDED.kind,
+                    state = EXCLUDED.state,
+                    domains = EXCLUDED.domains,
+                    entity_ids = EXCLUDED.entity_ids,
+                    sensitivity_tier = EXCLUDED.sensitivity_tier,
+                    confidence = EXCLUDED.confidence,
+                    importance = EXCLUDED.importance,
+                    occurred_at = EXCLUDED.occurred_at,
+                    valid_until = EXCLUDED.valid_until,
+                    source_event_ids = EXCLUDED.source_event_ids,
+                    superseded_by_id = EXCLUDED.superseded_by_id,
+                    metadata_json = EXCLUDED.metadata_json,
+                    updated_at = NOW()
+                RETURNING id
+                """,
+                (
+                    atom_key,
+                    atom.get("title", ""),
+                    atom["content"],
+                    kind,
+                    state,
+                    domains,
+                    entity_ids,
+                    tier,
+                    float(atom.get("confidence", 0.8)),
+                    float(atom.get("importance", 1.0)),
+                    occurred_at,
+                    atom.get("valid_until"),
+                    source_event_ids,
+                    atom.get("superseded_by_id"),
+                    Json(atom.get("metadata_json") or {}),
+                ),
+            )
+            row = cur.fetchone()
             assert row is not None
             return int(row[0])
-        except Exception:
-            conn.rollback()
-            raise
 
     def get_memory_atom(self, atom_id: int) -> dict[str, Any] | None:
-        with self._cursor() as cur:
+        with self._read_cursor() as cur:
             cur.execute("SELECT * FROM memory_atoms WHERE id = %s", (int(atom_id),))
             row = cur.fetchone()
             return self._norm_atom(row) if row is not None else None
@@ -2887,21 +2917,15 @@ class PgMemoryCoreStore(MemoryCoreStore):
         new_state: str = "superseded",
     ) -> None:
         _validate_state(new_state)
-        conn = self._connect()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE memory_atoms
-                    SET state = %s, superseded_by_id = %s, updated_at = NOW()
-                    WHERE id = %s
-                    """,
-                    (new_state, int(new_atom_id), int(old_atom_id)),
-                )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+        with self._write_cursor() as cur:
+            cur.execute(
+                """
+                UPDATE memory_atoms
+                SET state = %s, superseded_by_id = %s, updated_at = NOW()
+                WHERE id = %s
+                """,
+                (new_state, int(new_atom_id), int(old_atom_id)),
+            )
 
     def query_memory_atoms(
         self,
@@ -2980,7 +3004,7 @@ class PgMemoryCoreStore(MemoryCoreStore):
                 id DESC
             LIMIT %s
         """
-        with self._cursor() as cur:
+        with self._read_cursor() as cur:
             cur.execute(sql, params)
             return [self._norm_atom(r) for r in cur.fetchall()]
 
@@ -3004,41 +3028,35 @@ class PgMemoryCoreStore(MemoryCoreStore):
         period_label: str = "",
     ) -> None:
         tier_rank(max_tier)
-        conn = self._connect()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO compiled_dossiers
-                        (dossier_key, max_tier, dossier_type, title, domain_code,
-                         entity_id, period_label, is_dirty)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE)
-                    ON CONFLICT (dossier_key, max_tier) DO UPDATE SET
-                        dossier_type = CASE WHEN EXCLUDED.dossier_type <> '' THEN EXCLUDED.dossier_type ELSE compiled_dossiers.dossier_type END,
-                        title = CASE WHEN EXCLUDED.title <> '' THEN EXCLUDED.title ELSE compiled_dossiers.title END,
-                        domain_code = CASE WHEN EXCLUDED.domain_code <> '' THEN EXCLUDED.domain_code ELSE compiled_dossiers.domain_code END,
-                        entity_id = COALESCE(EXCLUDED.entity_id, compiled_dossiers.entity_id),
-                        period_label = CASE WHEN EXCLUDED.period_label <> '' THEN EXCLUDED.period_label ELSE compiled_dossiers.period_label END,
-                        is_dirty = TRUE,
-                        updated_at = NOW()
-                    """,
-                    (
-                        dossier_key,
-                        max_tier,
-                        dossier_type,
-                        title,
-                        domain_code,
-                        entity_id,
-                        period_label,
-                    ),
-                )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+        with self._write_cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO compiled_dossiers
+                    (dossier_key, max_tier, dossier_type, title, domain_code,
+                     entity_id, period_label, is_dirty)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE)
+                ON CONFLICT (dossier_key, max_tier) DO UPDATE SET
+                    dossier_type = CASE WHEN EXCLUDED.dossier_type <> '' THEN EXCLUDED.dossier_type ELSE compiled_dossiers.dossier_type END,
+                    title = CASE WHEN EXCLUDED.title <> '' THEN EXCLUDED.title ELSE compiled_dossiers.title END,
+                    domain_code = CASE WHEN EXCLUDED.domain_code <> '' THEN EXCLUDED.domain_code ELSE compiled_dossiers.domain_code END,
+                    entity_id = COALESCE(EXCLUDED.entity_id, compiled_dossiers.entity_id),
+                    period_label = CASE WHEN EXCLUDED.period_label <> '' THEN EXCLUDED.period_label ELSE compiled_dossiers.period_label END,
+                    is_dirty = TRUE,
+                    updated_at = NOW()
+                """,
+                (
+                    dossier_key,
+                    max_tier,
+                    dossier_type,
+                    title,
+                    domain_code,
+                    entity_id,
+                    period_label,
+                ),
+            )
 
     def list_dirty_dossiers(self, limit: int = 50) -> list[dict[str, Any]]:
-        with self._cursor() as cur:
+        with self._read_cursor() as cur:
             cur.execute(
                 """
                 SELECT * FROM compiled_dossiers
@@ -3058,45 +3076,39 @@ class PgMemoryCoreStore(MemoryCoreStore):
         structured_json: dict[str, Any],
         source_atom_ids: list[int],
     ) -> dict[str, Any]:
-        from psycopg2.extras import Json, RealDictCursor
+        from psycopg2.extras import Json
 
         tier_rank(max_tier)
         atom_ids = [int(i) for i in source_atom_ids]
-        conn = self._connect()
-        try:
-            with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute(
-                    """
-                    INSERT INTO compiled_dossiers
-                        (dossier_key, max_tier, dossier_type, title, summary_md,
-                         structured_json, source_atom_ids, version, is_dirty, compiled_at)
-                    VALUES (%s, %s, 'domain', %s, %s, %s, %s, 1, FALSE, NOW())
-                    ON CONFLICT (dossier_key, max_tier) DO UPDATE SET
-                        summary_md = EXCLUDED.summary_md,
-                        structured_json = EXCLUDED.structured_json,
-                        source_atom_ids = EXCLUDED.source_atom_ids,
-                        version = compiled_dossiers.version + 1,
-                        is_dirty = FALSE,
-                        compiled_at = NOW(),
-                        updated_at = NOW()
-                    RETURNING *
-                    """,
-                    (
-                        dossier_key,
-                        max_tier,
-                        dossier_key,
-                        summary_md,
-                        Json(structured_json or {}),
-                        atom_ids,
-                    ),
-                )
-                row = cur.fetchone()
-            conn.commit()
+        with self._write_cursor(dict_cursor=True) as cur:
+            cur.execute(
+                """
+                INSERT INTO compiled_dossiers
+                    (dossier_key, max_tier, dossier_type, title, summary_md,
+                     structured_json, source_atom_ids, version, is_dirty, compiled_at)
+                VALUES (%s, %s, 'domain', %s, %s, %s, %s, 1, FALSE, NOW())
+                ON CONFLICT (dossier_key, max_tier) DO UPDATE SET
+                    summary_md = EXCLUDED.summary_md,
+                    structured_json = EXCLUDED.structured_json,
+                    source_atom_ids = EXCLUDED.source_atom_ids,
+                    version = compiled_dossiers.version + 1,
+                    is_dirty = FALSE,
+                    compiled_at = NOW(),
+                    updated_at = NOW()
+                RETURNING *
+                """,
+                (
+                    dossier_key,
+                    max_tier,
+                    dossier_key,
+                    summary_md,
+                    Json(structured_json or {}),
+                    atom_ids,
+                ),
+            )
+            row = cur.fetchone()
             assert row is not None
             return self._norm_dossier(row)
-        except Exception:
-            conn.rollback()
-            raise
 
     def get_dossier(
         self,
@@ -3106,7 +3118,7 @@ class PgMemoryCoreStore(MemoryCoreStore):
         tiers = _validate_tiers(allowed_tiers)
         if not tiers:
             return None
-        with self._cursor() as cur:
+        with self._read_cursor() as cur:
             cur.execute(
                 """
                 SELECT * FROM compiled_dossiers
@@ -3146,7 +3158,7 @@ class PgMemoryCoreStore(MemoryCoreStore):
                 )
                 params.extend([like, like, like])
         where_sql = " AND ".join(clauses)
-        with self._cursor() as cur:
+        with self._read_cursor() as cur:
             cur.execute(
                 f"SELECT * FROM compiled_dossiers WHERE {where_sql}",
                 params,
@@ -3158,7 +3170,7 @@ class PgMemoryCoreStore(MemoryCoreStore):
         self,
         allowed_tiers: list[str] | None = None,
     ) -> list[dict[str, Any]]:
-        with self._cursor() as cur:
+        with self._read_cursor() as cur:
             if allowed_tiers is not None:
                 tiers = _validate_tiers(allowed_tiers)
                 if not tiers:
@@ -3201,46 +3213,40 @@ class PgMemoryCoreStore(MemoryCoreStore):
             token_hash = hash_token(str(profile["raw_token"]))
         if not token_hash:
             raise ValueError("caller_profile requires token_hash")
-        conn = self._connect()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO caller_profiles
-                        (profile_id, display_name, token_hash, allowed_tiers,
-                         allowed_domains, allow_financial_sql, can_write,
-                         is_active, metadata_json)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (profile_id) DO UPDATE SET
-                        display_name = EXCLUDED.display_name,
-                        token_hash = EXCLUDED.token_hash,
-                        allowed_tiers = EXCLUDED.allowed_tiers,
-                        allowed_domains = EXCLUDED.allowed_domains,
-                        allow_financial_sql = EXCLUDED.allow_financial_sql,
-                        can_write = EXCLUDED.can_write,
-                        is_active = EXCLUDED.is_active,
-                        metadata_json = EXCLUDED.metadata_json,
-                        updated_at = NOW()
-                    """,
-                    (
-                        profile["profile_id"],
-                        profile.get("display_name", ""),
-                        str(token_hash),
-                        allowed_tiers,
-                        allowed_domains,
-                        bool(profile.get("allow_financial_sql", False)),
-                        bool(profile.get("can_write", False)),
-                        bool(profile.get("is_active", True)),
-                        Json(profile.get("metadata_json") or {}),
-                    ),
-                )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+        with self._write_cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO caller_profiles
+                    (profile_id, display_name, token_hash, allowed_tiers,
+                     allowed_domains, allow_financial_sql, can_write,
+                     is_active, metadata_json)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (profile_id) DO UPDATE SET
+                    display_name = EXCLUDED.display_name,
+                    token_hash = EXCLUDED.token_hash,
+                    allowed_tiers = EXCLUDED.allowed_tiers,
+                    allowed_domains = EXCLUDED.allowed_domains,
+                    allow_financial_sql = EXCLUDED.allow_financial_sql,
+                    can_write = EXCLUDED.can_write,
+                    is_active = EXCLUDED.is_active,
+                    metadata_json = EXCLUDED.metadata_json,
+                    updated_at = NOW()
+                """,
+                (
+                    profile["profile_id"],
+                    profile.get("display_name", ""),
+                    str(token_hash),
+                    allowed_tiers,
+                    allowed_domains,
+                    bool(profile.get("allow_financial_sql", False)),
+                    bool(profile.get("can_write", False)),
+                    bool(profile.get("is_active", True)),
+                    Json(profile.get("metadata_json") or {}),
+                ),
+            )
 
     def get_caller_profile(self, profile_id: str) -> dict[str, Any] | None:
-        with self._cursor() as cur:
+        with self._read_cursor() as cur:
             cur.execute(
                 "SELECT * FROM caller_profiles WHERE profile_id = %s",
                 (profile_id,),
@@ -3252,7 +3258,7 @@ class PgMemoryCoreStore(MemoryCoreStore):
         if not raw_token:
             return None
         digest = hash_token(raw_token)
-        with self._cursor() as cur:
+        with self._read_cursor() as cur:
             cur.execute(
                 "SELECT * FROM caller_profiles WHERE token_hash = %s AND is_active = TRUE",
                 (digest,),
@@ -3268,7 +3274,7 @@ class PgMemoryCoreStore(MemoryCoreStore):
 
     def get_stats(self) -> dict[str, int]:
         stats: dict[str, int] = {}
-        with self._cursor() as cur:
+        with self._read_cursor() as cur:
             for table in _STATS_TABLES:
                 cur.execute(f"SELECT COUNT(*) AS cnt FROM {table}")
                 row = cur.fetchone()

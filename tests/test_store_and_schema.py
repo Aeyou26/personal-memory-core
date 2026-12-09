@@ -110,6 +110,20 @@ class TestConfig(unittest.TestCase):
             )
             self.assertEqual(cfg.data_dir, Path(env["MEMORY_DATA_DIR"]))
 
+        # In direct mode, vault MUST be stripped even if explicitly listed in MEMORY_ALLOW_CLOUD_TIERS
+        direct_env = {
+            "MEMORY_LLM_GATEWAY_MODE": "direct",
+            "MEMORY_ALLOW_CLOUD_TIERS": "public,work,personal,vault",
+        }
+        with mock.patch.dict(os.environ, direct_env, clear=True):
+            cfg_direct = MemoryConfig.from_env()
+            self.assertEqual(cfg_direct.llm_gateway_mode, "direct")
+            self.assertEqual(
+                cfg_direct.allow_cloud_tiers,
+                ("public", "work", "personal"),
+            )
+            self.assertNotIn("vault", cfg_direct.allow_cloud_tiers)
+
 
 class TestStoreAndSchema(unittest.TestCase):
     def setUp(self) -> None:
@@ -330,6 +344,59 @@ class TestStoreAndSchema(unittest.TestCase):
         for item in agg:
             self.assertIsInstance(item["total_cents"], int)
             self.assertIsInstance(item["tx_count"], int)
+
+        # group_by="none" and group_by="" aggregate totals per currency
+        for gb in ("none", ""):
+            agg_all = self.store.aggregate_transactions(
+                date_from="2026-12-01",
+                date_to="2026-12-31",
+                direction="out",
+                group_by=gb,
+            )
+            self.assertEqual(
+                agg_all,
+                [
+                    {
+                        "currency": "CNY",
+                        "group_key": "ALL",
+                        "tx_count": 1,
+                        "total_cents": 12850,
+                    },
+                    {
+                        "currency": "USD",
+                        "group_key": "ALL",
+                        "tx_count": 1,
+                        "total_cents": 2000,
+                    },
+                ],
+            )
+
+        # allowed_tiers SQL wall on list_transactions and aggregate_transactions
+        self.assertEqual(
+            self.store.list_transactions(allowed_tiers=["public", "work"]),
+            [],
+        )
+        self.assertEqual(
+            self.store.aggregate_transactions(allowed_tiers=["public", "work"]),
+            [],
+        )
+        self.assertEqual(
+            self.store.list_transactions(allowed_tiers=[]),
+            [],
+        )
+        self.assertEqual(
+            self.store.aggregate_transactions(allowed_tiers=[]),
+            [],
+        )
+        vault_txs = self.store.list_transactions(
+            allowed_tiers=["public", "work", "personal", "vault"]
+        )
+        self.assertEqual(len(vault_txs), 2)
+        vault_agg = self.store.aggregate_transactions(
+            allowed_tiers=["public", "work", "personal", "vault"],
+            group_by="none",
+        )
+        self.assertEqual(len(vault_agg), 2)
 
         # Invalid group_by rejected
         with self.assertRaises(ValueError):
@@ -710,6 +777,161 @@ class TestStoreAndSchema(unittest.TestCase):
         self.assertEqual(stats["compiled_dossiers"], 4)
         self.assertEqual(stats["caller_profiles"], 2)
         self.assertEqual(stats["memory_atoms"], 1)
+
+
+def _pg_is_reachable(dsn: str) -> bool:
+    try:
+        import psycopg2
+
+        conn = psycopg2.connect(dsn, connect_timeout=2)
+        conn.close()
+        return True
+    except Exception:
+        return False
+
+
+class TestPgStoreParity(unittest.TestCase):
+    """Automated PostgreSQL 18.3 parity tests using an isolated temporary database."""
+
+    _MAINT_DSN = "postgresql://postgres:313131@127.0.0.1:5432/postgres"
+    _TEST_DB = "personal_memory_unit_t1"
+    _TEST_DSN = f"postgresql://postgres:313131@127.0.0.1:5432/{_TEST_DB}"
+
+    def setUp(self) -> None:
+        if not _pg_is_reachable(self._MAINT_DSN):
+            self.skipTest("Local PostgreSQL 18.3 is not reachable")
+        self.store = PgMemoryCoreStore(self._TEST_DSN)
+        self.init_info = self.store.init_schema()
+
+    def tearDown(self) -> None:
+        store = getattr(self, "store", None)
+        if store is not None:
+            store.close()
+        if _pg_is_reachable(self._MAINT_DSN):
+            import psycopg2
+
+            mc = psycopg2.connect(self._MAINT_DSN)
+            try:
+                mc.autocommit = True
+                with mc.cursor() as cur:
+                    cur.execute(
+                        f"DROP DATABASE IF EXISTS {self._TEST_DB} WITH (FORCE)"
+                    )
+            finally:
+                mc.close()
+
+    def test_pg_group_by_none_empty_and_allowed_tiers_wall(self) -> None:
+        self.assertEqual(self.init_info["backend"], "postgresql")
+        self.assertTrue(self.init_info["pg_trgm"])
+
+        res = self.store.insert_transactions(
+            [
+                {
+                    "source_id": "pg_wx",
+                    "provider": "wechat_pay",
+                    "occurred_at": "2026-12-05T12:00:05+08:00",
+                    "direction": "out",
+                    "amount_cents": 12850,
+                    "currency": "CNY",
+                    "counterparty": "美团外卖",
+                    "category_l1": "餐饮",
+                    "dedup_hash": "pg_unit_1",
+                },
+                {
+                    "source_id": "pg_card",
+                    "provider": "bank",
+                    "occurred_at": "2026-12-06T09:00:00+08:00",
+                    "direction": "out",
+                    "amount_cents": 2000,
+                    "currency": "USD",
+                    "counterparty": "OpenAI",
+                    "category_l1": "工具订阅",
+                    "dedup_hash": "pg_unit_2",
+                },
+            ]
+        )
+        self.assertEqual(res["inserted"], 2)
+        self.assertEqual(len(res["ids"]), 2)
+
+        for gb in ("none", ""):
+            agg = self.store.aggregate_transactions(
+                date_from="2026-12-01",
+                date_to="2026-12-31",
+                direction="out",
+                group_by=gb,
+            )
+            self.assertEqual(
+                agg,
+                [
+                    {
+                        "currency": "CNY",
+                        "group_key": "ALL",
+                        "tx_count": 1,
+                        "total_cents": 12850,
+                    },
+                    {
+                        "currency": "USD",
+                        "group_key": "ALL",
+                        "tx_count": 1,
+                        "total_cents": 2000,
+                    },
+                ],
+            )
+
+        # Tier SQL wall on transactions
+        self.assertEqual(
+            self.store.list_transactions(allowed_tiers=["public", "work"]),
+            [],
+        )
+        self.assertEqual(
+            self.store.aggregate_transactions(
+                allowed_tiers=["public", "work"],
+                group_by="none",
+            ),
+            [],
+        )
+        self.assertEqual(
+            self.store.list_transactions(allowed_tiers=[]),
+            [],
+        )
+        self.assertEqual(
+            len(
+                self.store.list_transactions(
+                    allowed_tiers=["public", "work", "personal", "vault"]
+                )
+            ),
+            2,
+        )
+        self.assertEqual(
+            len(
+                self.store.aggregate_transactions(
+                    allowed_tiers=["public", "work", "personal", "vault"],
+                    group_by="",
+                )
+            ),
+            2,
+        )
+
+    def test_pg_read_error_recovery_and_no_idle_in_transaction(self) -> None:
+        import psycopg2
+        from psycopg2 import extensions
+
+        # Normal read must NOT leave connection idle in transaction
+        domains = self.store.list_domains()
+        self.assertEqual(len(domains), 7)
+        self.assertIsNotNone(self.store._conn)
+        self.assertEqual(self.store._conn.status, extensions.STATUS_READY)
+
+        # Failed read (malformed timestamp) must rollback cleanly and NOT poison connection
+        with self.assertRaises(psycopg2.Error):
+            self.store.list_transactions(date_from="not-a-timestamp")
+
+        self.assertEqual(self.store._conn.status, extensions.STATUS_READY)
+
+        # Subsequent reads MUST succeed cleanly
+        domains_after = self.store.list_domains()
+        self.assertEqual(len(domains_after), 7)
+        self.assertEqual(self.store._conn.status, extensions.STATUS_READY)
 
 
 if __name__ == "__main__":
