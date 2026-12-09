@@ -160,7 +160,7 @@ def _compute_tx_dedup_hash(row: dict[str, Any]) -> str:
             str(row.get("occurred_at", "")),
             str(row.get("direction", "")),
             str(row.get("amount_cents", "")),
-            str(row.get("currency", "CNY")),
+            str(row.get("currency") or "CNY").strip().upper(),
             str(row.get("counterparty", "")),
             str(row.get("memo", "")),
         ]
@@ -178,6 +178,11 @@ def _filter_tier_summaries(
     return {k: v for k, v in tier_summaries.items() if k in allowed_set}
 
 
+def _dossier_rank_key(d: dict[str, Any]) -> tuple[int, int]:
+    is_compiled = 1 if (int(d.get("version") or 0) > 0 or bool(str(d.get("summary_md") or "").strip())) else 0
+    return (is_compiled, tier_rank(d["max_tier"]))
+
+
 def _select_highest_dossiers(
     rows: list[dict[str, Any]],
     limit: int,
@@ -186,9 +191,7 @@ def _select_highest_dossiers(
     for row in rows:
         key = row["dossier_key"]
         existing = best_by_key.get(key)
-        if existing is None or tier_rank(row["max_tier"]) > tier_rank(
-            existing["max_tier"]
-        ):
+        if existing is None or _dossier_rank_key(row) > _dossier_rank_key(existing):
             best_by_key[key] = row
 
     result = list(best_by_key.values())
@@ -1708,7 +1711,7 @@ class SqliteTestStore(MemoryCoreStore):
         if not rows:
             return None
         dossiers = [self._row_to_dossier(r) for r in rows]
-        return max(dossiers, key=lambda d: tier_rank(d["max_tier"]))
+        return max(dossiers, key=_dossier_rank_key)
 
     def search_dossiers(
         self,
@@ -1792,7 +1795,8 @@ class SqliteTestStore(MemoryCoreStore):
 
     def upsert_caller_profile(self, profile: dict[str, Any]) -> None:
         conn = self._require_conn()
-        allowed_tiers = _validate_tiers(list(profile.get("allowed_tiers") or ["public"]))
+        raw_tiers = profile.get("allowed_tiers")
+        allowed_tiers = _validate_tiers(list(raw_tiers) if raw_tiers is not None else ["public"])
         allowed_domains = _merge_unique_str_list(
             [],
             list(profile.get("allowed_domains") or []),
@@ -3150,7 +3154,7 @@ class PgMemoryCoreStore(MemoryCoreStore):
             rows = [self._norm_dossier(r) for r in cur.fetchall()]
         if not rows:
             return None
-        return max(rows, key=lambda d: tier_rank(d["max_tier"]))
+        return max(rows, key=_dossier_rank_key)
 
     def search_dossiers(
         self,
@@ -3224,7 +3228,8 @@ class PgMemoryCoreStore(MemoryCoreStore):
     def upsert_caller_profile(self, profile: dict[str, Any]) -> None:
         from psycopg2.extras import Json
 
-        allowed_tiers = _validate_tiers(list(profile.get("allowed_tiers") or ["public"]))
+        raw_tiers = profile.get("allowed_tiers")
+        allowed_tiers = _validate_tiers(list(raw_tiers) if raw_tiers is not None else ["public"])
         allowed_domains = _merge_unique_str_list(
             [],
             list(profile.get("allowed_domains") or []),

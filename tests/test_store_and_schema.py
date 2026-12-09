@@ -960,6 +960,17 @@ class TestPgStoreParity(unittest.TestCase):
         self.assertIsNone(self.store.get_raw_event_by_dedup_hash("pg_missing_hash_999"))
         self.assertEqual(self.store._conn.status, extensions.STATUS_READY)
 
+    def test_uncompiled_higher_tier_dossier_does_not_shadow_compiled_lower_tier(self) -> None:
+        self.store.mark_dossier_dirty("self:core", "personal", "self_profile", "Self Personal")
+        self.store.save_compiled_dossier("self:core", "personal", "compiled personal view", {}, [])
+        # Mark vault projection dirty without compiling it (version=0, summary_md="")
+        self.store.mark_dossier_dirty("self:core", "vault", "self_profile", "Self Vault")
+        d = self.store.get_dossier("self:core", allowed_tiers=["public", "work", "personal", "vault"])
+        self.assertIsNotNone(d)
+        assert d is not None
+        self.assertEqual(d["max_tier"], "personal")
+        self.assertEqual(d["summary_md"], "compiled personal view")
+
 
 if __name__ == "__main__":
     unittest.main()
