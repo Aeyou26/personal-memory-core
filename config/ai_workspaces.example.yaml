@@ -62,7 +62,8 @@ roots:
       - "USER.md"
       - "SOUL.md"
       - "IDENTITY.md"
-      - "**/*.md"
+      - "BOOTSTRAP.md"
+      - "memory/**/*.md"
 
   - source_id: ai_workbuddy_workspace
     source_type: ai_workbuddy
@@ -84,8 +85,9 @@ roots:
       - tools_ai
       - growth
     include_globs:
-      - "**/*.md"
-      - "**/*.jsonl"
+      - "workspace/**/*.md"
+      - "agents/**/*.md"
+      - "agents/**/*.jsonl"
 
   - source_id: ai_openclaw_autoclaw
     source_type: ai_openclaw
@@ -95,8 +97,9 @@ roots:
       - tools_ai
       - work
     include_globs:
-      - "**/*.md"
-      - "**/*.jsonl"
+      - "workspace/**/*.md"
+      - "agents/**/*.md"
+      - "agents/**/*.jsonl"
 
   - source_id: ai_project_doc
     source_type: ai_project_doc

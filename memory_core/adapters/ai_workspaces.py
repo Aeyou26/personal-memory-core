@@ -46,6 +46,15 @@ DENIED_DIR_NAMES: frozenset[str] = frozenset(
         ".secrets",
         "credentials",
         "tokens",
+        "npm",
+        "binaries",
+        "site-packages",
+        "offline_wheels",
+        "connectors-marketplace",
+        "connectors-marketplace-sources",
+        "skills-marketplace",
+        "app",
+        "extensions",
     }
 )
 
