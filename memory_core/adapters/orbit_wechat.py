@@ -795,8 +795,9 @@ def _parse_text_export(
     default_chat: str,
     fallback_dt: datetime,
 ) -> list[dict[str, Any]]:
-    """Parse structured chat lines when present, otherwise return clean chunk blocks."""
+    """Parse structured chat lines when present, preserving multiline continuations & preamble."""
     parsed_msgs: list[dict[str, Any]] = []
+    leading_lines: list[str] = []
     for seq, raw_line in enumerate(text.splitlines()):
         line = raw_line.strip()
         if not line:
@@ -806,6 +807,18 @@ def _parse_text_export(
             dt = _parse_datetime(m.group("ts"), fallback=fallback_dt)
             speaker = m.group("sender").strip()
             content = m.group("content").strip()
+            if leading_lines and not parsed_msgs:
+                parsed_msgs.append(
+                    {
+                        "chat": default_chat,
+                        "speaker": "",
+                        "dt": dt,
+                        "epoch": dt.timestamp(),
+                        "seq": -1,
+                        "line": "\n".join(leading_lines),
+                    }
+                )
+                leading_lines = []
             parsed_msgs.append(
                 {
                     "chat": default_chat,
@@ -816,6 +829,10 @@ def _parse_text_export(
                     "line": f"[{dt.strftime('%Y-%m-%d %H:%M:%S')}] {speaker}: {content}",
                 }
             )
+        elif parsed_msgs:
+            parsed_msgs[-1]["line"] += "\n" + line
+        else:
+            leading_lines.append(line)
     return parsed_msgs
 
 

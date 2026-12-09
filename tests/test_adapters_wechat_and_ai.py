@@ -763,6 +763,119 @@ class TestAdaptersWeChatAndAi(unittest.TestCase):
         self.assertNotIn("SECRET_DIR_LEAK", combined)
         self.assertNotIn("MZ_EXE_NOISE", combined)
 
+    def test_ai_workspace_excludes_env_variants_and_matches_leading_dot_globs(self) -> None:
+        ws_root = self.root / "dot_ws"
+        (ws_root / ".system_generated" / "logs").mkdir(parents=True)
+        (ws_root / ".claude" / "notes").mkdir(parents=True)
+
+        # Files that MUST match leading-dot globs
+        (ws_root / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+            json.dumps({"role": "user", "content": "隐藏目录 transcript 命中测试"}, ensure_ascii=False)
+            + "\n",
+            encoding="utf-8",
+        )
+        (ws_root / ".claude" / "history.jsonl").write_text(
+            json.dumps({"display": "隐藏目录 claude history 命中测试"}, ensure_ascii=False)
+            + "\n",
+            encoding="utf-8",
+        )
+        (ws_root / ".claude" / "notes" / "guide.md").write_text(
+            "隐藏目录 claude markdown 命中测试",
+            encoding="utf-8",
+        )
+
+        # .env* variants that MUST be excluded even under **/*
+        (ws_root / ".envrc").write_text("EXPORT_ENVRC_SECRET=1\n", encoding="utf-8")
+        (ws_root / ".env_local").write_text("EXPORT_ENV_LOCAL_SECRET=1\n", encoding="utf-8")
+        (ws_root / ".env-prod").write_text("EXPORT_ENV_PROD_SECRET=1\n", encoding="utf-8")
+
+        roots_override = [
+            {
+                "source_id": "dot_glob_check",
+                "source_type": "ai_antigravity",
+                "root": str(ws_root),
+                "tier": "personal",
+                "domains": ["tools_ai"],
+                "include_globs": [
+                    ".system_generated/logs/transcript.jsonl",
+                    "./.claude/history.jsonl",
+                    ".claude/**/*.md",
+                ],
+            },
+            {
+                "source_id": "env_wildcard_check",
+                "source_type": "ai_project_doc",
+                "root": str(ws_root),
+                "tier": "work",
+                "domains": ["work"],
+                "include_globs": ["**/*"],
+            },
+        ]
+
+        res = scan_ai_workspaces(self.store, roots_override=roots_override)
+        self.assertEqual(res["files_scanned"], 6)  # 3 files x 2 roots, all 3 .env* skipped in both
+
+        events = self.store.list_raw_events(allowed_tiers=["work", "personal"], limit=50)
+        combined = "\n".join(e["content_text"] for e in events)
+        self.assertIn("隐藏目录 transcript 命中测试", combined)
+        self.assertIn("隐藏目录 claude history 命中测试", combined)
+        self.assertIn("隐藏目录 claude markdown 命中测试", combined)
+        self.assertNotIn("EXPORT_ENVRC_SECRET", combined)
+        self.assertNotIn("EXPORT_ENV_LOCAL_SECRET", combined)
+        self.assertNotIn("EXPORT_ENV_PROD_SECRET", combined)
+
+    def test_wechat_text_export_preserves_multiline_messages_and_preamble(self) -> None:
+        export_dir = self.root / "wechat_multiline"
+        export_dir.mkdir()
+        (export_dir / "multiline.txt").write_text(
+            "=== 导出会话：产品复盘 ===\n"
+            "2026-12-08 19:00:00 林总: 本周总结如下：\n"
+            "1. 完成四层存储架构搭建\n"
+            "2. 账单对账误差归零\n"
+            "3. 下周推进 MCP 接入\n"
+            "2026-12-08 19:05:00 我: 收到，按计划执行\n",
+            encoding="utf-8",
+        )
+
+        res = import_wechat_export_dir(self.store, export_dir, tier="personal")
+        self.assertEqual(res["files_scanned"], 1)
+        self.assertEqual(res["events_inserted"], 1)
+
+        events = self.store.list_raw_events(allowed_tiers=["personal"], limit=10)
+        self.assertEqual(len(events), 1)
+        body = events[0]["content_text"]
+        self.assertIn("=== 导出会话：产品复盘 ===", body)
+        self.assertIn("本周总结如下：", body)
+        self.assertIn("1. 完成四层存储架构搭建", body)
+        self.assertIn("2. 账单对账误差归零", body)
+        self.assertIn("3. 下周推进 MCP 接入", body)
+        self.assertIn("收到，按计划执行", body)
+
+    def test_duplicate_manual_note_uses_indexed_dedup_lookup(self) -> None:
+        first = ingest_note(
+            self.store,
+            title="索引去重验证",
+            content="重复写入同一条笔记应通过 dedup_hash 索引 O(1) 返回原 event_id。",
+            domains=["growth"],
+            kind="fact",
+            tier="personal",
+        )
+        with patch.object(
+            self.store,
+            "list_raw_events",
+            side_effect=AssertionError("Must not full-scan list_raw_events on duplicate ingest"),
+        ):
+            second = ingest_note(
+                self.store,
+                title="索引去重验证",
+                content="重复写入同一条笔记应通过 dedup_hash 索引 O(1) 返回原 event_id。",
+                domains=["growth"],
+                kind="fact",
+                tier="personal",
+            )
+        self.assertEqual(second["event_id"], first["event_id"])
+        self.assertEqual(second["atom_id"], first["atom_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

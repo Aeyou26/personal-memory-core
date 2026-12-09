@@ -52,17 +52,9 @@ def _ensure_manual_source(store: MemoryCoreStore, now_iso: str) -> None:
 def _find_event_id_by_dedup_hash(
     store: MemoryCoreStore,
     dedup_hash: str,
-    tier: str,
 ) -> int:
-    candidates = store.list_raw_events(
-        extract_status="done",
-        allowed_tiers=[tier],
-        limit=100000,
-    )
-    for ev in candidates:
-        if ev.get("dedup_hash") == dedup_hash:
-            return int(ev["id"])
-    return 0
+    existing = store.get_raw_event_by_dedup_hash(dedup_hash)
+    return int(existing["id"]) if existing is not None else 0
 
 
 def _mark_affected_dossiers_dirty(
@@ -149,7 +141,7 @@ def ingest_note(
     if ev_res["ids"]:
         event_id = int(ev_res["ids"][0])
     else:
-        event_id = _find_event_id_by_dedup_hash(store, dedup_hash, tier)
+        event_id = _find_event_id_by_dedup_hash(store, dedup_hash)
 
     is_rule = kind == "profile_rule"
     atom_id = store.upsert_memory_atom(
@@ -237,7 +229,7 @@ def upsert_profile_rule(
     if ev_res["ids"]:
         event_id = int(ev_res["ids"][0])
     else:
-        event_id = _find_event_id_by_dedup_hash(store, dedup_hash, tier)
+        event_id = _find_event_id_by_dedup_hash(store, dedup_hash)
 
     atom_id = store.upsert_memory_atom(
         {

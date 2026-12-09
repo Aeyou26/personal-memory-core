@@ -193,6 +193,12 @@ class TestStoreAndSchema(unittest.TestCase):
         self.assertEqual(res["skipped"], 1)
         self.assertEqual(len(res["ids"]), 1)
         ev_id = res["ids"][0]
+
+        found = self.store.get_raw_event_by_dedup_hash("h1")
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(found["id"], ev_id)
+        self.assertIsNone(self.store.get_raw_event_by_dedup_hash("missing_hash"))
         self.assertIsInstance(ev_id, int)
 
         # Tier filter wall on raw_events
@@ -931,6 +937,27 @@ class TestPgStoreParity(unittest.TestCase):
         # Subsequent reads MUST succeed cleanly
         domains_after = self.store.list_domains()
         self.assertEqual(len(domains_after), 7)
+        self.assertEqual(self.store._conn.status, extensions.STATUS_READY)
+
+        # Indexed get_raw_event_by_dedup_hash parity on PG
+        ev_res = self.store.insert_raw_events(
+            [
+                {
+                    "source_id": "pg_test",
+                    "source_type": "manual_note",
+                    "title": "pg dedup lookup",
+                    "content_text": "verify pg get_raw_event_by_dedup_hash",
+                    "sensitivity_tier": "work",
+                    "dedup_hash": "pg_unique_dedup_hash_001",
+                }
+            ]
+        )
+        self.assertEqual(ev_res["inserted"], 1)
+        found_pg = self.store.get_raw_event_by_dedup_hash("pg_unique_dedup_hash_001")
+        self.assertIsNotNone(found_pg)
+        assert found_pg is not None
+        self.assertEqual(found_pg["id"], ev_res["ids"][0])
+        self.assertIsNone(self.store.get_raw_event_by_dedup_hash("pg_missing_hash_999"))
         self.assertEqual(self.store._conn.status, extensions.STATUS_READY)
 
 

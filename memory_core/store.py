@@ -249,6 +249,10 @@ class MemoryCoreStore(ABC):
         ...
 
     @abstractmethod
+    def get_raw_event_by_dedup_hash(self, dedup_hash: str) -> dict[str, Any] | None:
+        ...
+
+    @abstractmethod
     def list_raw_events(
         self,
         extract_status: str | None = None,
@@ -815,6 +819,14 @@ class SqliteTestStore(MemoryCoreStore):
                 skipped += 1
         conn.commit()
         return {"inserted": inserted, "skipped": skipped, "ids": ids}
+
+    def get_raw_event_by_dedup_hash(self, dedup_hash: str) -> dict[str, Any] | None:
+        conn = self._require_conn()
+        row = conn.execute(
+            "SELECT * FROM raw_events WHERE dedup_hash = ?",
+            (str(dedup_hash),),
+        ).fetchone()
+        return self._row_to_raw_event(row) if row is not None else None
 
     def list_raw_events(
         self,
@@ -2312,6 +2324,15 @@ class PgMemoryCoreStore(MemoryCoreStore):
                 else:
                     skipped += 1
         return {"inserted": inserted, "skipped": skipped, "ids": ids}
+
+    def get_raw_event_by_dedup_hash(self, dedup_hash: str) -> dict[str, Any] | None:
+        with self._read_cursor() as cur:
+            cur.execute(
+                "SELECT * FROM raw_events WHERE dedup_hash = %s",
+                (str(dedup_hash),),
+            )
+            row = cur.fetchone()
+            return self._norm_row(row) if row is not None else None
 
     def list_raw_events(
         self,

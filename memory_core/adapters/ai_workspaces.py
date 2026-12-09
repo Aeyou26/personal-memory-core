@@ -50,8 +50,7 @@ DENIED_DIR_NAMES: frozenset[str] = frozenset(
 )
 
 DENIED_FILENAME_PATTERNS: tuple[str, ...] = (
-    ".env",
-    ".env.*",
+    ".env*",
     "*.env",
     "*.env.*",
     "*secret*",
@@ -183,7 +182,10 @@ def is_excluded_path(
 
 
 def _glob_to_regex(pattern: str) -> re.Pattern[str]:
-    pat = pattern.replace("\\", "/").lstrip("./")
+    pat = pattern.replace("\\", "/")
+    while pat.startswith("./"):
+        pat = pat[2:]
+    pat = pat.lstrip("/")
     out: list[str] = ["^"]
     i = 0
     n = len(pat)
