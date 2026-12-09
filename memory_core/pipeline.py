@@ -59,20 +59,20 @@ _EXTRACT_SYSTEM_PROMPT = (
     "你是严谨的中文个人全维记忆架构师。请从给定的原始事件（可能是AI对话、项目文档、个人笔记或微信聊天）中，"
     "提炼高价值、可复用的知识图谱实体（nodes）、实体关系（edges）和原子记忆（atoms），严格返回唯一 JSON 对象：{\"nodes\": [...], \"edges\": [...], \"atoms\": [...]}。\n"
     "【硬性提炼质量红线】\n"
-    "1. 全部 title、content、summary、description 必须使用简洁准确的中文，绝不复读无意义寒暄（如「好的」「收到」「说话」「111」）；若整段内容都是无意义寒暄、纯系统模板或纯代码片段无个人/业务信息，直接返回空数组 {\"nodes\":[],\"edges\":[],\"atoms\":[]}。\n"
-    "2. 严禁把测试对话或机器人演示人设（例如测试账号 try/try: 的模拟客服对话、演示话术模板）误当成用户的真实身份！若某段内容是用户测试机器人/写代码演示，应客观标注为「项目测试/功能演示」，而不是用户的真实职业。\n"
+    "1. 全部 title、content、summary、description 必须使用简洁准确的中文，绝不复读无意义寒暄（如「好的」「收到」「说话」「111」）；若整段内容是纯系统引导模板（如 BOOTSTRAP/AGENTS/SOUL 默认设定）、克隆的第三方开源项目说明书（如 SillyTavern/Kronos/Vite 模板）或纯代码片段无用户个人/业务信息，直接返回空数组 {\"nodes\":[],\"edges\":[],\"atoms\":[]}。\n"
+    "2. 严禁把测试对话或机器人演示人设（例如测试账号 try/try: 的模拟客服对话、演示话术模板）误当成用户的真实身份！严禁把服务号推送或公众号广告当成用户的人脉或工作。\n"
     "3. 严禁为无意义代号或系统号建实体节点（禁止创建「3」「1」「测试」「try」「文件传输助手」「微信ClawBot」「AI」「用户」「我」等水节点）；用户本人如需连边，统一用 canonical_name='我'、node_type='self'。\n"
     "4. node_type 只能从这 10 类中选：self, person, org, project, event, location, topic, skill, asset, goal。\n"
     "5. atom 的 kind 只能从这 7 类中选：fact（客观事实）, decision（关键决定）, commitment（承诺/待办）, preference（偏好习惯）, lesson（复盘教训）, profile_rule（个人原则）, financial_summary（财务摘要）。\n"
     "6. atom 的 domains 必须是 1~3 个合法领域码数组：work（工作与事业）, finance_invest（财务与投资）, growth（成长与学习）, relationships（人脉与关系）, life_health（生活与健康）, design_creative（设计与创意）, tools_ai（工具与AI）。\n"
     "7. 若新原子更新、推翻或完成了上下文中已有的 active decision/preference/commitment，设置 supersedes_atom_id（旧原子整数ID）与 new_state_for_old（'superseded' 或 'done'）；严禁推翻 confidence>=1.0 的 profile_rule。\n"
-    "8. 宁缺毋滥：每条事件最多提炼 2~6 个高价值原子与核心实体，每条边必须指明清晰的中文/英文语义关系（works_on/collaborates_with/client_of/uses_tool/decided/interested_in/located_in/owns/part_of/related_to）。"
+    "8. 宁缺毋滥：每条事件最多提炼 2~5 个高价值原子与核心实体，每条边必须指明清晰的中文/英文语义关系（works_on/collaborates_with/client_of/uses_tool/decided/interested_in/located_in/owns/part_of/related_to）。"
 )
 
 _COMPILE_SYSTEM_PROMPT = (
     "你是严谨的中文个人全维记忆档案主编。请将给定的当前有效原子记忆（atoms）汇总为一份结构清晰、结论先行、可直接供其他 AI 秒懂的中文 Markdown 汇总档案。\n"
     "要求：\n"
-    "1. 严格忠实于给定 atoms，绝不编造未出现的事实，绝不把测试对话/演示人设写成用户的真实身份；\n"
+    "1. 严格忠实于给定 atoms，绝不编造未出现的事实，绝不把测试对话/演示人设/第三方开源项目写成用户的真实职业或自研项目；\n"
     "2. 严格遵守密级边界（绝不提及未提供的其他密级内容）；\n"
     "3. 突出：核心定位与当前重心、正在推进的关键项目/事项、已拍板的关键决策、待办与承诺、核心习惯偏好与复盘教训；\n"
     "4. 严格返回唯一 JSON 对象：{\"summary_md\": \"Markdown字符串\", \"structured_json\": {\"current_focus\": [...], \"key_decisions\": [...], \"open_commitments\": [...], \"key_people\": [...], \"highlights\": [...]}}。"
@@ -451,6 +451,20 @@ def _extract_single_event(
                 resolved = node_id_by_name.get(str(ename).strip())
                 if resolved is not None and resolved not in entity_ids:
                     entity_ids.append(resolved)
+            # Fallback: auto-link nodes extracted from this event when mentioned in title/content
+            if not entity_ids and node_id_by_name:
+                haystack = f"{raw_atom.get('title') or ''} {content}".lower()
+                for nname, nid in node_id_by_name.items():
+                    if len(nname) >= 2 and nname != "我" and nname.lower() in haystack:
+                        if nid not in entity_ids:
+                            entity_ids.append(nid)
+                if not entity_ids:
+                    # Link up to 3 primary non-self nodes created in the same event
+                    for nname, nid in node_id_by_name.items():
+                        if nname != "我" and nid not in entity_ids:
+                            entity_ids.append(nid)
+                        if len(entity_ids) >= 3:
+                            break
 
             supersedes_id = _parse_optional_int(raw_atom.get("supersedes_atom_id"))
             new_state_for_old = str(raw_atom.get("new_state_for_old") or "superseded").strip()
