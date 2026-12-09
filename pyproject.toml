@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "personal-memory-core"
+version = "0.1.0"
+description = "Local-first four-layer personal memory core on PostgreSQL 18 with deterministic L3 recall and MCP support"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "pydantic>=2.8.0",
+    "httpx>=0.27.0",
+    "psycopg2-binary>=2.9.9",
+    "openpyxl>=3.1.0",
+    "PyYAML>=6.0.0",
+    "python-dotenv>=1.0.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["memory_core*"]
