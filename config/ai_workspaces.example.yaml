@@ -1,0 +1,124 @@
+# Example AI Workspace Scanner configuration for Personal Memory Core.
+# Copy to config/ai_workspaces.yaml (or pass custom config_path) to customize roots.
+#
+# Strict secret & noise denylist is always enforced in code regardless of include_globs:
+#   - Filenames matching: .env*, *.env, *secret*, *key*, *token*
+#   - Directories: .git, node_modules, cache, blobs, __pycache__, .venv, venv, dist, build
+#   - Binaries/archives: *.exe, *.dll, *.zip, *.db, *.sqlite*, media files
+#   - Oversized files: > 2 MB (2,097,152 bytes)
+
+max_file_bytes: 2097152
+chunk_chars: 3000
+
+roots:
+  - source_id: ai_antigravity
+    source_type: ai_antigravity
+    root: ~/.gemini/antigravity
+    tier: personal
+    domains:
+      - tools_ai
+      - work
+      - growth
+    include_globs:
+      - "brain/*/*.md"
+      - "brain/*/.system_generated/logs/transcript.jsonl"
+
+  - source_id: ai_codex
+    source_type: ai_codex
+    root: ~/.codex
+    tier: personal
+    domains:
+      - tools_ai
+      - work
+    include_globs:
+      - "memories*/**/*.md"
+      - "memories*/**/*.jsonl"
+      - "archived_sessions/**/*.jsonl"
+      - "archived_sessions/**/*.md"
+      - "dictation-history/**/*.md"
+      - "dictation-history/**/*.txt"
+      - "dictation-history/**/*.jsonl"
+
+  - source_id: ai_claude
+    source_type: ai_claude
+    root: ~/.claude
+    tier: personal
+    domains:
+      - tools_ai
+      - work
+    include_globs:
+      - "history.jsonl"
+      - "projects/**/*.jsonl"
+      - "CLAUDE.md"
+
+  - source_id: ai_workbuddy
+    source_type: ai_workbuddy
+    root: ~/.workbuddy
+    tier: personal
+    domains:
+      - growth
+      - tools_ai
+    include_globs:
+      - "USER.md"
+      - "SOUL.md"
+      - "IDENTITY.md"
+      - "**/*.md"
+
+  - source_id: ai_workbuddy_workspace
+    source_type: ai_workbuddy
+    root: ~/WorkBuddy
+    tier: personal
+    domains:
+      - work
+      - tools_ai
+    include_globs:
+      - "**/*.md"
+      - "**/*.txt"
+      - "**/*.jsonl"
+
+  - source_id: ai_openclaw
+    source_type: ai_openclaw
+    root: ~/.openclaw
+    tier: personal
+    domains:
+      - tools_ai
+      - growth
+    include_globs:
+      - "**/*.md"
+      - "**/*.jsonl"
+
+  - source_id: ai_openclaw_autoclaw
+    source_type: ai_openclaw
+    root: ~/.openclaw-autoclaw
+    tier: personal
+    domains:
+      - tools_ai
+      - work
+    include_globs:
+      - "**/*.md"
+      - "**/*.jsonl"
+
+  - source_id: ai_project_doc
+    source_type: ai_project_doc
+    root: D:\project
+    tier: work
+    domains:
+      - work
+      - tools_ai
+    include_globs:
+      - "*/README.md"
+      - "*/AGENTS.md"
+      - "*/docs/**/*.md"
+
+  - source_id: ai_inbox
+    source_type: ai_inbox
+    root: ~/AI-Compass-Inbox
+    tier: personal
+    domains:
+      - growth
+      - tools_ai
+    include_globs:
+      - "**/*.md"
+      - "**/*.txt"
+      - "**/*.json"
+      - "**/*.jsonl"
