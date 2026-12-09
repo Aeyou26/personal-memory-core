@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from datetime import date, datetime, time
 from pathlib import Path
 
 import openpyxl
@@ -486,6 +487,141 @@ class TestFinanceBills(unittest.TestCase):
         self.assertEqual(by_dir[2500000]["tx_nature"], "income")
         self.assertEqual(by_dir[50000]["tx_nature"], "internal_transfer")
         self.assertTrue(by_dir[50000]["exclude_from_totals"])
+
+    def test_xlsx_bank_native_date_and_time_columns_reconcile_with_app_row(self) -> None:
+        bank_xlsx = self.tmp_path / "bank_native_dates.xlsx"
+        wb = openpyxl.Workbook()
+        try:
+            ws = wb.active
+            assert ws is not None
+            ws.append(["招商银行交易流水明细"])
+            ws.append(["账号: 6225****1234"])
+            ws.append(["交易日期", "交易时间", "收入", "支出", "余额", "对方户名", "交易摘要", "交易流水号"])
+            # Row 1: native Excel date + native Excel time
+            ws.append(
+                [
+                    date(2026, 12, 5),
+                    time(12, 0, 30),
+                    None,
+                    128.50,
+                    9871.50,
+                    "财付通-微信支付",
+                    "快捷支付",
+                    "BK_XLSX_1",
+                ]
+            )
+            # Row 2: native Excel midnight datetime + string time
+            ws.append(
+                [
+                    datetime(2026, 12, 5, 0, 0, 0),
+                    "14:15:45",
+                    None,
+                    66.00,
+                    9805.50,
+                    "支付宝-消费",
+                    "快捷支付",
+                    "BK_XLSX_2",
+                ]
+            )
+            wb.save(bank_xlsx)
+        finally:
+            wb.close()
+
+        wx_csv = "\n".join(
+            [
+                "微信支付账单明细",
+                "----------------------微信支付账单明细列表--------------------",
+                "交易时间,交易类型,交易对方,商品,收/支,金额(元),支付方式,当前状态,交易单号,商户单号,备注",
+                "2026-12-05 12:00:05,商户消费,美团外卖,午餐,支出,¥128.50,招商银行储蓄卡,支付成功,WX_N1,M1,/",
+            ]
+        )
+        ali_csv = "\n".join(
+            [
+                "支付宝交易记录明细查询",
+                "---------------------------------",
+                "交易时间,交易分类,交易对方,对方账号,商品说明,收/支,金额,收/付款方式,交易状态,交易订单号,商家订单号,备注",
+                "2026-12-05 14:15:10,餐饮美食,盒马鲜生,hema@alipay.com,生鲜,支出,¥66.00,招商银行储蓄卡,交易成功,ALI_N2,M2,",
+            ]
+        )
+        wx_path = self.tmp_path / "wx_native.csv"
+        ali_path = self.tmp_path / "ali_native.csv"
+        wx_path.write_bytes(wx_csv.encode("utf-8-sig"))
+        ali_path.write_bytes(ali_csv.encode("utf-8-sig"))
+
+        r_bank = import_finance_file(self.store, bank_xlsx, account_label="招行XLSX")
+        self.assertEqual(r_bank["provider"], "bank")
+        self.assertEqual(r_bank["inserted"], 2)
+
+        r_wx = import_finance_file(self.store, wx_path, account_label="微信")
+        self.assertEqual(r_wx["reconciled"], 1)
+
+        r_ali = import_finance_file(self.store, ali_path, account_label="支付宝")
+        self.assertEqual(r_ali["reconciled"], 1)
+
+        all_tx = self.store.list_transactions(include_excluded=True)
+        by_ext = {r["external_tx_id"]: r for r in all_tx}
+        self.assertEqual(by_ext["BK_XLSX_1"]["occurred_at"], "2026-12-05T12:00:30+08:00")
+        self.assertEqual(by_ext["BK_XLSX_2"]["occurred_at"], "2026-12-05T14:15:45+08:00")
+        self.assertTrue(by_ext["BK_XLSX_1"]["exclude_from_totals"])
+        self.assertEqual(by_ext["BK_XLSX_1"]["reconciled_with_id"], by_ext["WX_N1"]["id"])
+        self.assertTrue(by_ext["BK_XLSX_2"]["exclude_from_totals"])
+        self.assertEqual(by_ext["BK_XLSX_2"]["reconciled_with_id"], by_ext["ALI_N2"]["id"])
+
+        totals = self.store.aggregate_transactions(direction="out", group_by="none")
+        self.assertEqual(totals, [{"currency": "CNY", "group_key": "ALL", "tx_count": 2, "total_cents": 19450}])
+
+    def test_custom_payment_rail_keywords_in_rules_yaml_governs_reconciliation(self) -> None:
+        custom_rules_path = self.tmp_path / "custom_finance_rules.yaml"
+        custom_rules_path.write_text(
+            "payment_rail_keywords:\n  - \"快钱聚合代扣\"\n",
+            encoding="utf-8",
+        )
+
+        bank_csv = "\n".join(
+            [
+                "招商银行交易流水明细",
+                "交易时间,收/支,金额,币种,对方户名,交易摘要,交易流水号",
+                "2026-12-12 12:00:30,支出,88.00,CNY,快钱聚合代扣-商户,快捷支付,BK_CUST_1",
+                "2026-12-12 12:00:30,支出,99.00,CNY,网联清算,快捷支付,BK_CUST_2",
+            ]
+        )
+        wx_csv = "\n".join(
+            [
+                "微信支付账单明细",
+                "----------------------微信支付账单明细列表--------------------",
+                "交易时间,交易类型,交易对方,商品,收/支,金额(元),支付方式,当前状态,交易单号,商户单号,备注",
+                "2026-12-12 12:00:05,商户消费,精品咖啡馆,咖啡豆,支出,¥88.00,招商银行储蓄卡,支付成功,WX_CUST_1,MC1,/",
+                "2026-12-12 12:00:05,商户消费,书店,技术书籍,支出,¥99.00,招商银行储蓄卡,支付成功,WX_CUST_2,MC2,/",
+            ]
+        )
+        bank_path = self.tmp_path / "bank_custom_rail.csv"
+        wx_path = self.tmp_path / "wx_custom_rail.csv"
+        bank_path.write_bytes(bank_csv.encode("utf-8-sig"))
+        wx_path.write_bytes(wx_csv.encode("utf-8-sig"))
+
+        import_finance_file(
+            self.store,
+            bank_path,
+            account_label="招行自定义",
+            rules_path=custom_rules_path,
+        )
+        res_wx = import_finance_file(
+            self.store,
+            wx_path,
+            account_label="微信自定义",
+            rules_path=custom_rules_path,
+        )
+        # Only 快钱聚合代扣 matches custom payment_rail_keywords; 网联清算 does NOT!
+        self.assertEqual(res_wx["reconciled"], 1)
+
+        by_ext = {
+            r["external_tx_id"]: r
+            for r in self.store.list_transactions(include_excluded=True)
+        }
+        self.assertTrue(by_ext["BK_CUST_1"]["exclude_from_totals"])
+        self.assertEqual(by_ext["BK_CUST_1"]["reconciled_with_id"], by_ext["WX_CUST_1"]["id"])
+        self.assertFalse(by_ext["BK_CUST_2"]["exclude_from_totals"])
+        self.assertIsNone(by_ext["BK_CUST_2"]["reconciled_with_id"])
 
 
 if __name__ == "__main__":

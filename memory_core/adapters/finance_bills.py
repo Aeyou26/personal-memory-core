@@ -5,7 +5,8 @@ import csv
 import hashlib
 import io
 import re
-from datetime import date, datetime, timedelta, timezone
+from collections.abc import Sequence
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
@@ -471,6 +472,8 @@ def _clean_cell(val: Any) -> str:
         return val.strftime("%Y-%m-%d %H:%M:%S")
     if isinstance(val, date):
         return val.strftime("%Y-%m-%d")
+    if isinstance(val, time):
+        return val.strftime("%H:%M:%S")
     s = str(val).replace("\ufeff", "").replace("\u00a0", " ").replace("\u3000", " ").strip()
     if s.startswith("'") and len(s) > 1:
         s = s[1:].strip()
@@ -816,12 +819,52 @@ def _normalize_currency(raw_ccy: str, detected_from_amount: str | None) -> str:
     return "CNY"
 
 
+def _parse_time_of_day(raw_time: Any) -> time | None:
+    if raw_time is None:
+        return None
+    if isinstance(raw_time, datetime):
+        return raw_time.time().replace(microsecond=0)
+    if isinstance(raw_time, time):
+        return raw_time.replace(microsecond=0)
+
+    s = _clean_cell(raw_time)
+    if not s:
+        return None
+    try:
+        return time.fromisoformat(s).replace(microsecond=0)
+    except ValueError:
+        pass
+    try:
+        dt = datetime.fromisoformat(s.replace("/", "-"))
+        return dt.time().replace(microsecond=0)
+    except ValueError:
+        pass
+    for fmt in ("%H:%M:%S", "%H:%M", "%H%M%S", "%H%M"):
+        try:
+            return datetime.strptime(s, fmt).time()
+        except ValueError:
+            continue
+    return None
+
+
 def _parse_timestamp(raw_date: Any, raw_time: Any = None) -> str | None:
     if isinstance(raw_date, datetime):
-        dt = raw_date if raw_date.tzinfo is not None else raw_date.replace(tzinfo=_CST)
+        tz = raw_date.tzinfo if raw_date.tzinfo is not None else _CST
+        tod = _parse_time_of_day(raw_time) if raw_time is not None else None
+        if tod is not None and (
+            (raw_date.hour == 0 and raw_date.minute == 0 and raw_date.second == 0)
+            or (tod.hour != 0 or tod.minute != 0 or tod.second != 0)
+        ):
+            dt = datetime.combine(raw_date.date(), tod, tzinfo=tz)
+        else:
+            dt = raw_date if raw_date.tzinfo is not None else raw_date.replace(tzinfo=_CST)
         return dt.isoformat(timespec="seconds")
     if isinstance(raw_date, date):
-        dt = datetime(raw_date.year, raw_date.month, raw_date.day, tzinfo=_CST)
+        tod = _parse_time_of_day(raw_time) if raw_time is not None else None
+        if tod is not None:
+            dt = datetime.combine(raw_date, tod, tzinfo=_CST)
+        else:
+            dt = datetime(raw_date.year, raw_date.month, raw_date.day, tzinfo=_CST)
         return dt.isoformat(timespec="seconds")
 
     s_date = _clean_cell(raw_date)
@@ -1129,9 +1172,18 @@ def _parse_iso_dt(value: Any) -> datetime | None:
     return dt
 
 
-def _bank_rail_preferred_provider(bank_row: dict[str, Any]) -> tuple[bool, str | None]:
+def _bank_rail_preferred_provider(
+    bank_row: dict[str, Any],
+    payment_rail_keywords: Sequence[str] | None = None,
+) -> tuple[bool, str | None]:
+    keywords = (
+        tuple(str(kw).strip() for kw in payment_rail_keywords if str(kw).strip())
+        if payment_rail_keywords is not None
+        else PAYMENT_RAIL_KEYWORDS
+    )
     text = f"{bank_row.get('counterparty', '')} {bank_row.get('memo', '')}"
-    if not any(kw in text for kw in PAYMENT_RAIL_KEYWORDS):
+    text_lower = text.lower()
+    if not any(kw.lower() in text_lower for kw in keywords):
         return False, None
     has_alipay = "支付宝" in text
     has_wechat = ("微信" in text) or ("财付通" in text)
@@ -1145,6 +1197,7 @@ def _bank_rail_preferred_provider(bank_row: dict[str, Any]) -> tuple[bool, str |
 def _reconcile_cross_provider_internal(
     store: MemoryCoreStore,
     window_sec: int = 180,
+    payment_rail_keywords: Sequence[str] | None = None,
 ) -> tuple[int, set[str]]:
     all_bank_out = store.list_transactions(
         provider="bank",
@@ -1166,7 +1219,9 @@ def _reconcile_cross_provider_internal(
             continue
         if row.get("exclude_from_totals"):
             continue
-        is_rail, preferred_provider = _bank_rail_preferred_provider(row)
+        is_rail, preferred_provider = _bank_rail_preferred_provider(
+            row, payment_rail_keywords=payment_rail_keywords
+        )
         if not is_rail:
             continue
         dt = _parse_iso_dt(row.get("occurred_at"))
@@ -1251,9 +1306,19 @@ def _reconcile_cross_provider_internal(
 def reconcile_cross_provider_transactions(
     store: MemoryCoreStore,
     window_sec: int = 180,
+    payment_rail_keywords: Sequence[str] | None = None,
 ) -> dict[str, int]:
     """Reconcile generic payment-rail bank out rows against Alipay/WeChat Pay out rows."""
-    reconciled_count, _ = _reconcile_cross_provider_internal(store, window_sec=window_sec)
+    rail_keywords = (
+        payment_rail_keywords
+        if payment_rail_keywords is not None
+        else load_finance_rules().get("payment_rail_keywords")
+    )
+    reconciled_count, _ = _reconcile_cross_provider_internal(
+        store,
+        window_sec=window_sec,
+        payment_rail_keywords=rail_keywords,
+    )
     return {"reconciled": reconciled_count}
 
 
@@ -1330,7 +1395,10 @@ def import_finance_file(
         prepared_rows.append(prepared)
 
     insert_res = store.insert_transactions(prepared_rows)
-    reconciled_count, recon_periods = _reconcile_cross_provider_internal(store)
+    reconciled_count, recon_periods = _reconcile_cross_provider_internal(
+        store,
+        payment_rail_keywords=rules.get("payment_rail_keywords"),
+    )
 
     dirty_periods: list[str] = []
     if insert_res["inserted"] > 0 or reconciled_count > 0:
