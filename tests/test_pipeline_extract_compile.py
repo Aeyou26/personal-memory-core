@@ -17,6 +17,7 @@ from memory_core.llm_client import (
     extract_json_object,
 )
 from memory_core.pipeline import (
+    _extract_single_event,
     compile_dirty_dossiers,
     compile_finance_monthly_dossier,
     evolve_or_insert_atom,
@@ -186,6 +187,51 @@ class TestPipelineExtractAndCompile(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.store.close()
+
+    def test_wechat_person_requires_verifiable_human_evidence(self) -> None:
+        event = {
+            "id": 1, "source_type": "wechat_work", "sensitivity_tier": "work",
+            "content_text": "小陈负责评审，项目星桥明天上线，600227走弱。"
+        }
+        with patch.object(LlmGatewayClient, "chat_json", return_value={"nodes": [
+            {"node_type": "person", "canonical_name": "小陈",
+             "person_evidence": {"kind": "explicit_human_role", "quote": "小陈负责评审"}},
+            {"node_type": "person", "canonical_name": "星桥",
+             "person_evidence": {"kind": "explicit_human_role", "quote": "星桥是本次评审负责人"}},
+            {"node_type": "person", "canonical_name": "600227",
+             "person_evidence": {"kind": "explicit_human_role", "quote": "600227走弱"}},
+            {"node_type": "person", "canonical_name": "网名甲"},
+        ]}):
+            _extract_single_event(self.store, LlmGatewayClient(MemoryConfig()), event)
+        self.assertEqual([(n["node_type"], n["canonical_name"]) for n in self.store.get_kg_nodes()], [("person", "小陈")])
+
+    def test_extract_keeps_verified_owner_and_security_types(self) -> None:
+        owner_id = self.store.upsert_kg_node({
+            "node_type": "self", "canonical_name": "我",
+            "aliases": ["例名", "work-alias"], "sensitivity_tier": "work",
+            "attributes_json": {"verified_owner_name": "例名", "verified_work_wechat_aliases": ["work-alias"]},
+        })
+        asset_id = self.store.upsert_kg_node({
+            "node_type": "asset", "canonical_name": "示例股份", "aliases": ["012345"],
+            "sensitivity_tier": "work", "attributes_json": {"verified_security_code": "012345"},
+        })
+        nodes = [
+            {"node_type": "person", "canonical_name": "work-alias："},
+            {"node_type": "person", "canonical_name": "012345", "summary": "错误的人物简介"},
+            {"node_type": "person", "canonical_name": "正常联系人",
+             "person_evidence": {"kind": "explicit_human_role", "quote": "正常联系人负责验收"}},
+        ]
+        event = {"id": 1, "source_type": "wechat_work", "sensitivity_tier": "work", "content_text": "正常联系人负责验收"}
+        with patch.object(LlmGatewayClient, "chat_json", return_value={
+            "nodes": nodes,
+            "edges": [{"src_name": "work-alias：", "dst_name": "012345", "relation": "interested_in"}],
+        }) as chat:
+            _extract_single_event(self.store, LlmGatewayClient(MemoryConfig()), event)
+            self.assertNotIn("verified_work_wechat_aliases", chat.call_args.args[1])
+        self.assertEqual({n["canonical_name"] for n in self.store.get_kg_nodes()}, {"我", "示例股份", "正常联系人"})
+        edges = self.store.get_kg_edges_for_nodes(node_ids=[owner_id], allowed_tiers=["work"])
+        self.assertEqual([(edge["src_node_id"], edge["dst_node_id"]) for edge in edges], [(owner_id, asset_id)])
+        self.assertEqual(self.store.get_kg_nodes(ids=[asset_id])[0]["summary"], "")
 
     def test_extract_parks_vault_event_in_direct_mode_and_replays_in_redacting_mode(self) -> None:
         self.store.insert_raw_events(

@@ -1,6 +1,11 @@
 .superpowers/
 data/
+*.db
+*.sqlite
+*.sqlite3
 .env
+.env.*
+!.env.example
 __pycache__/
 *.pyc
 *.pyo
@@ -8,3 +13,6 @@ __pycache__/
 .pytest_cache/
 dist/
 build/
+*.log
+.DS_Store
+Thumbs.db

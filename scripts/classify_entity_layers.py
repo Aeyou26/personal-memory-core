@@ -53,8 +53,8 @@ WECHAT_GROUPS = {
 }
 
 SKIP_CONTACT_KEYWORDS = (
-    "try：", "try:", "except：", "except:", "placeholder", "sessionholder",
-    "文件传输助手", "微信团队", "微信支付", "clawbot", "古今瑞",
+    "except：", "except:", "placeholder", "sessionholder",
+    "文件传输助手", "微信团队", "微信支付", "clawbot",
 )
 
 
@@ -123,10 +123,17 @@ def sync_real_hub_contacts(store: PgMemoryCoreStore) -> int:
     conn.close()
 
     with store._read_cursor() as cur:
-        cur.execute("SELECT id, canonical_name FROM kg_nodes")
-        existing = {str(r["canonical_name"]).strip(): int(r["id"]) for r in cur.fetchall()}
+        cur.execute("SELECT id, canonical_name, node_type, attributes_json FROM kg_nodes")
+        nodes = cur.fetchall()
 
-    self_id = existing.get("我")
+    existing = {str(r["canonical_name"]).strip(): int(r["id"]) for r in nodes}
+    owner = next((r for r in nodes if r["node_type"] == "self" and r["canonical_name"] == "我"), None)
+    self_id = int(owner["id"]) if owner else None
+    self_attrs = owner["attributes_json"] if owner else {}
+    own_work_names = {
+        str(alias).rstrip(":： ").casefold()
+        for alias in (self_attrs.get("verified_work_wechat_aliases") or [])
+    }
     added = 0
     for uname, dname, is_group in rows:
         uname_s = str(uname or "").strip()
@@ -135,6 +142,8 @@ def sync_real_hub_contacts(store: PgMemoryCoreStore) -> int:
             continue
         # Skip Official Accounts (gh_*) and test/system placeholders
         if uname_s.startswith("gh_") or any(k in name.lower() for k in SKIP_CONTACT_KEYWORDS):
+            continue
+        if not is_group and not uname_s.endswith("@chatroom") and name.rstrip(":： ").casefold() in own_work_names:
             continue
         is_grp = bool(is_group) or uname_s.endswith("@chatroom") or (name in WECHAT_GROUPS)
         ntype = "org" if is_grp else "person"

@@ -260,6 +260,12 @@ def sync_orbit_hub_db(
 
     source_id = "orbit_hub_work"
     existing_source = store.get_source(source_id)
+    source_config = dict((existing_source or {}).get("config_json") or {})
+    source_config.update(hub_db_path=str(db_path), gap_sec=int(gap_sec))
+    account_label = {
+        "personal": "个人微信", "work": "工作微信",
+    }.get(source_config.get("wechat_account_role"), "微信")
+    source_label = f"ORBIT 采集 · {account_label}"
     prev_cursor = dict((existing_source or {}).get("cursor_json") or {})
     last_msg_id = int(prev_cursor.get("last_msg_id") or 0)
 
@@ -333,9 +339,9 @@ def sync_orbit_hub_db(
             {
                 "source_id": source_id,
                 "source_type": "wechat_work",
-                "display_name": "ORBIT Hub Work WeChat",
+                "display_name": source_label,
                 "default_tier": tier,
-                "config_json": {"hub_db_path": str(db_path), "gap_sec": int(gap_sec)},
+                "config_json": source_config,
                 "cursor_json": {"last_msg_id": last_msg_id},
                 "last_synced_at": now_iso,
             }
@@ -401,7 +407,7 @@ def sync_orbit_hub_db(
                     "source_id": source_id,
                     "source_type": "wechat_work",
                     "external_id": f"orbit:{contact_id}:{first_id}-{last_id}",
-                    "title": f"微信工作会话 · {display_name} ({chunk_date})",
+                    "title": f"{account_label}会话 · {display_name} ({chunk_date})",
                     "content_text": content_text,
                     "participants": participants,
                     "occurred_at": chunk[-1]["dt"].isoformat(),
@@ -426,9 +432,9 @@ def sync_orbit_hub_db(
         {
             "source_id": source_id,
             "source_type": "wechat_work",
-            "display_name": "ORBIT Hub Work WeChat",
+            "display_name": source_label,
             "default_tier": tier,
-            "config_json": {"hub_db_path": str(db_path), "gap_sec": int(gap_sec)},
+            "config_json": source_config,
             "cursor_json": {"last_msg_id": max_msg_id},
             "last_synced_at": now_iso,
         }

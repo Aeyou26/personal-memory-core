@@ -1,7 +1,7 @@
 """Clean rebuild of the memory graph using DeepSeek.
 
-1. Reset derived layers (kg_edges, kg_nodes, memory_atoms, compiled_dossiers).
-2. Mark noise raw_events as 'skipped' (test chats, service accounts, cloned OSS, templates).
+1. Reset derived layers while keeping verified identity and security nodes.
+2. Mark noise raw_events as 'skipped' (service accounts, cloned OSS, templates).
 3. Extract a curated, source-balanced set of high-signal events with N parallel threads.
 4. Compile all dirty dossiers via DeepSeek.
 """
@@ -52,12 +52,10 @@ NOISE_SQL = [
     "UPDATE raw_events SET extract_status='skipped', extract_error='noise:self_schema' "
     "WHERE (source_id='ai_project_doc' AND title LIKE '%%memory-core/docs/superpowers/plans/%%') "
     "OR (source_id='ai_antigravity' AND title LIKE '%%personal-memory-core-design.md%%')",
-    # wechat test chats, system placeholders, service accounts (short pushes)
+    # WeChat system placeholders and service accounts.
     "UPDATE raw_events SET extract_status='skipped', extract_error='noise:wechat_test_or_service' "
-    "WHERE source_id='orbit_hub_work' AND (title LIKE '%%try：%%' OR title LIKE '%%try:%%' "
-    "OR title LIKE '%%placeholder_foldgroup%%' OR title LIKE '%%文件传输助手%%' "
-    "OR title LIKE '%%ClawBot%%' OR title LIKE '%%sessionholder%%' OR title LIKE '%%微信团队%%' "
-    "OR length(content_text) < 80)",
+    "WHERE source_id='orbit_hub_work' AND (title LIKE '%%placeholder_foldgroup%%' OR title LIKE '%%文件传输助手%%' "
+    "OR title LIKE '%%ClawBot%%' OR title LIKE '%%sessionholder%%' OR title LIKE '%%微信团队%%')",
 ]
 
 
@@ -69,7 +67,16 @@ def main() -> None:
     llm = LlmGatewayClient(cfg, timeout=120.0)
 
     with store._write_cursor() as cur:
-        cur.execute("TRUNCATE kg_edges, memory_atoms, compiled_dossiers, kg_nodes RESTART IDENTITY CASCADE")
+        cur.execute("TRUNCATE kg_edges, memory_atoms, compiled_dossiers RESTART IDENTITY CASCADE")
+        cur.execute(
+            """
+            DELETE FROM kg_nodes
+            WHERE NOT (
+                node_type = 'self' AND attributes_json ? 'verified_owner_name'
+                OR node_type = 'asset' AND attributes_json ? 'verified_security_code'
+            )
+            """
+        )
         cur.execute("UPDATE raw_events SET extract_status='pending', extract_error='' "
                     "WHERE extract_status <> 'deferred_vault'")
         for sql in NOISE_SQL:

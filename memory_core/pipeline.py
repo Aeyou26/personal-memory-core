@@ -60,8 +60,9 @@ _EXTRACT_SYSTEM_PROMPT = (
     "提炼高价值、可复用的知识图谱实体（nodes）、实体关系（edges）和原子记忆（atoms），严格返回唯一 JSON 对象：{\"nodes\": [...], \"edges\": [...], \"atoms\": [...]}。\n"
     "【硬性提炼质量红线】\n"
     "1. 全部 title、content、summary、description 必须使用简洁准确的中文，绝不复读无意义寒暄（如「好的」「收到」「说话」「111」）；若整段内容是纯系统引导模板（如 BOOTSTRAP/AGENTS/SOUL 默认设定）、克隆的第三方开源项目说明书（如 SillyTavern/Kronos/Vite 模板）或纯代码片段无用户个人/业务信息，直接返回空数组 {\"nodes\":[],\"edges\":[],\"atoms\":[]}。\n"
-    "2. 严禁把测试对话或机器人演示人设（例如测试账号 try/try: 的模拟客服对话、演示话术模板）误当成用户的真实身份！严禁把服务号推送或公众号广告当成用户的人脉或工作。\n"
-    "3. 严禁为无意义代号或系统号建实体节点（禁止创建「3」「1」「测试」「try」「文件传输助手」「微信ClawBot」「AI」「用户」「我」等水节点）；用户本人如需连边，统一用 canonical_name='我'、node_type='self'。\n"
+    "2. 根据内容和来源识别演示或模拟话术，微信昵称本身不能证明会话是测试；服务号推送和广告不能作为人脉或工作经历的证据。\n"
+    "3. 跳过系统号和无法核实的代号。用户本人需连边时使用 canonical_name='我'、node_type='self'。仅在语境明确指向自然人时标为 person；持仓、证券简称和证券代码对应 asset，公司主体对应 org。无法确认类型时先保留原始证据，省略该节点。\n"
+    "   微信 person 必须附 person_evidence={kind:'explicit_human_role',quote:'含候选姓名及明确人物行为或身份的连续原文'}。昵称、通讯录名、会话标题、群里被提及或跟某人同群，只能当候选线索。同名不合并。项目、机构、产品、证券和机器人应按其实际类型处理。\n"
     "4. node_type 只能从这 10 类中选：self, person, org, project, event, location, topic, skill, asset, goal。同时每个 node 必须在 attributes_json 中标注 entity_scope 分层：\n"
     "   - entity_scope='real_life'：真实世界跨事件实体（真实好友/人脉、真实公司/机构、真实微信群、真实项目/事业如写小说这件事本身、真实资产/股票/资料）；\n"
     "   - entity_scope='scoped_subentity'：仅在单个项目/创作/任务内部产生的局部元素（如小说虚构角色、单项目内部技术模块/临时模型），必须填写 parent_entity（所属真实项目名）与 sub_role（fictional_character/project_module/task_detail），严禁把虚构角色与真实好友平级！\n"
@@ -77,7 +78,7 @@ _COMPILE_SYSTEM_PROMPT = (
     "要求：\n"
     "1. 严格忠实于给定 atoms，绝不编造未出现的事实，绝不把测试对话/演示人设/第三方开源项目写成用户的真实职业或自研项目；\n"
     "2. 严格遵守密级边界（绝不提及未提供的其他密级内容）；\n"
-    "3. 突出：核心定位与当前重心、正在推进的关键项目/事项、已拍板的关键决策、待办与承诺、核心习惯偏好与复盘教训；\n"
+    "3. 归纳共同主题、已发生事项、明确约定和仍待核对的变化。关键结论标注支持它的原子记忆 ID。区分谁说了什么、事实与判断、计划与完成，勿把第三方报道写成本人经历。key_people 只列已知实体类型为 person 或 self 的人物；证券和组织不得放入。\n"
     "4. 严格返回唯一 JSON 对象：{\"summary_md\": \"Markdown字符串\", \"structured_json\": {\"current_focus\": [...], \"key_decisions\": [...], \"open_commitments\": [...], \"key_people\": [...], \"highlights\": [...]}}。"
 )
 
@@ -344,6 +345,45 @@ def _parse_optional_int(val: Any) -> int | None:
         return None
 
 
+def _find_verified_entity(
+    store: MemoryCoreStore, name: str, source_type: str, proposed_type: str
+) -> dict[str, Any] | None:
+    alias = name.rstrip(":： ").casefold()
+    if not alias:
+        return None
+    for node in store.get_kg_nodes(query=alias):
+        attrs = node.get("attributes_json") or {}
+        if node["node_type"] == "self" and attrs.get("verified_owner_name"):
+            names = [node["canonical_name"], attrs["verified_owner_name"]]
+            if source_type == "wechat_work":
+                names.extend(attrs.get("verified_work_wechat_aliases") or [])
+        elif node["node_type"] == "asset" and attrs.get("verified_security_code"):
+            if proposed_type == "org" and alias == str(attrs.get("issuer") or "").casefold():
+                continue
+            names = [node["canonical_name"], attrs["verified_security_code"], *node["aliases"]]
+        else:
+            continue
+        if alias in {str(n).rstrip(":： ").casefold() for n in names}:
+            return node
+    return None
+
+
+def _wechat_person_evidence(raw_node: dict[str, Any], name: str, event: dict[str, Any]) -> bool:
+    lowered = name.casefold()
+    if name.isdecimal() or lowered.startswith(("gh_", "wxid_", "http://", "https://")) or lowered.endswith("@chatroom"):
+        return False
+    evidence = raw_node.get("person_evidence")
+    if not isinstance(evidence, dict) or evidence.get("kind") != "explicit_human_role":
+        return False
+    quote = evidence.get("quote")
+    return (
+        isinstance(quote, str)
+        and name in quote
+        and len(quote.strip()) > len(name)
+        and quote in str(event.get("content_text") or "")
+    )
+
+
 def _extract_single_event(
     store: MemoryCoreStore,
     llm: LlmGatewayClient,
@@ -372,6 +412,10 @@ def _extract_single_event(
     # 1. Upsert KG nodes
     node_id_by_name: dict[str, int] = {}
     node_id_by_typed_name: dict[tuple[str, str], int] = {}
+    source_type = str(ev.get("source_type") or "")
+    source = store.get_source(ev["source_id"]) if source_type.startswith("wechat_") and ev.get("source_id") else None
+    account_role = ((source or {}).get("config_json") or {}).get("wechat_account_role")
+    identity_source = {"work": "wechat_work", "personal": "wechat_personal"}.get(account_role, source_type)
     raw_nodes = result.get("nodes") or []
     if isinstance(raw_nodes, list):
         for raw_node in raw_nodes:
@@ -382,12 +426,25 @@ def _extract_single_event(
                 continue
             raw_type = str(raw_node.get("node_type") or "topic").strip()
             node_type = raw_type if raw_type in VALID_NODE_TYPES else "topic"
+            verified = _find_verified_entity(store, canonical_name, identity_source, node_type)
+            if verified is not None:
+                # Identity lookup stays local. A lower-tier event cannot link to a higher-tier node.
+                if tier_rank(verified["sensitivity_tier"]) <= tier_rank(ev_tier):
+                    nid = int(verified["id"])
+                    node_id_by_name[canonical_name] = nid
+                    node_id_by_name[verified["canonical_name"]] = nid
+                    node_id_by_typed_name[(node_type, canonical_name)] = nid
+                continue
+            if node_type == "person" and source_type.startswith("wechat_"):
+                if not _wechat_person_evidence(raw_node, canonical_name, ev):
+                    continue
             node_tier = _clamp_tier_at_least(raw_node.get("sensitivity_tier"), ev_tier)
             aliases = [
                 str(a).strip()
                 for a in (raw_node.get("aliases") or [])
                 if str(a).strip()
             ]
+            attrs = raw_node.get("attributes_json")
             nid = store.upsert_kg_node(
                 {
                     "node_type": node_type,
@@ -400,8 +457,8 @@ def _extract_single_event(
                         else {}
                     ),
                     "attributes_json": (
-                        raw_node.get("attributes_json")
-                        if isinstance(raw_node.get("attributes_json"), dict)
+                        {key: value for key, value in attrs.items() if not key.startswith("verified_")}
+                        if isinstance(attrs, dict)
                         else {}
                     ),
                     "sensitivity_tier": node_tier,
@@ -461,13 +518,6 @@ def _extract_single_event(
                     if len(nname) >= 2 and nname != "我" and nname.lower() in haystack:
                         if nid not in entity_ids:
                             entity_ids.append(nid)
-                if not entity_ids:
-                    # Link up to 3 primary non-self nodes created in the same event
-                    for nname, nid in node_id_by_name.items():
-                        if nname != "我" and nid not in entity_ids:
-                            entity_ids.append(nid)
-                        if len(entity_ids) >= 3:
-                            break
 
             supersedes_id = _parse_optional_int(raw_atom.get("supersedes_atom_id"))
             new_state_for_old = str(raw_atom.get("new_state_for_old") or "superseded").strip()
@@ -540,7 +590,7 @@ def _extract_single_event(
             relation_type = str(
                 raw_edge.get("relation_type") or raw_edge.get("relation") or ""
             ).strip()
-            if src_id is None or dst_id is None or not relation_type:
+            if src_id is None or dst_id is None or src_id == dst_id or not relation_type:
                 continue
 
             edge_tier = _clamp_tier_at_least(raw_edge.get("sensitivity_tier"), ev_tier)
@@ -1049,10 +1099,17 @@ def _build_compile_user_prompt(
                 "confidence": a.get("confidence", 0.8),
                 "importance": a.get("importance", 1.0),
                 "occurred_at": a.get("occurred_at", ""),
+                "entity_ids": a.get("entity_ids") or [],
             }
             for a in atoms
         ],
     }
+
+    entity_ids = sorted({int(eid) for a in atoms for eid in (a.get("entity_ids") or [])})
+    payload["entities"] = [
+        {"id": node["id"], "name": node["canonical_name"], "type": node["node_type"]}
+        for node in store.get_kg_nodes(ids=entity_ids, allowed_tiers=allowed_tiers, limit=len(entity_ids))
+    ]
 
     if dossier.get("entity_id") is not None:
         nodes = store.get_kg_nodes(
